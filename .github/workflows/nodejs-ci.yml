@@ -1,0 +1,435 @@
+# Reusable Node.js CI (npm, pnpm, yarn): install -> lint -> format check ->
+# type check -> unit tests + coverage gate -> build -> package -> security.
+# Works for Express, NestJS and generic Node/TypeScript services; the
+# frontend-ci workflow builds on it for React, Angular and Vue.
+#
+# Quality steps use a tri-state mode so enabled checks never skip silently:
+#   auto     -> run when the project defines the script, otherwise print a notice
+#   required -> fail clearly when the script is missing
+#   off      -> skip
+#
+#   jobs:
+#     ci:
+#       permissions: { contents: read, security-events: write, actions: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/nodejs-ci.yml@v1
+#       with:
+#         node-version: "22"
+name: Node.js CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version (ignored when node-version-file is set).
+        type: string
+        default: "22"
+      node-version-file:
+        description: .nvmrc / .node-version / package.json path relative to the repository root.
+        type: string
+        default: ""
+      package-manager:
+        description: auto (from lockfile), npm, pnpm or yarn.
+        type: string
+        default: auto
+      working-directory:
+        description: Directory containing package.json.
+        type: string
+        default: "."
+      lint:
+        description: auto, required or off (runs the lint script).
+        type: string
+        default: auto
+      lint-script:
+        description: package.json script for linting.
+        type: string
+        default: lint
+      format-check:
+        description: auto, required or off (runs the format script, or `prettier --check .` when a Prettier config exists).
+        type: string
+        default: auto
+      format-script:
+        description: package.json script for format checking.
+        type: string
+        default: format:check
+      typecheck:
+        description: auto, required or off (runs the typecheck script, or `tsc --noEmit` when tsconfig.json exists).
+        type: string
+        default: auto
+      typecheck-script:
+        description: package.json script for type checking.
+        type: string
+        default: typecheck
+      test:
+        description: auto, required or off.
+        type: string
+        default: auto
+      test-script:
+        description: package.json script for unit tests.
+        type: string
+        default: test
+      test-args:
+        description: Extra arguments passed to the test script, e.g. "--coverage".
+        type: string
+        default: ""
+      integration-test:
+        description: auto, required or off.
+        type: string
+        default: "off"
+      integration-test-script:
+        description: package.json script for integration tests.
+        type: string
+        default: test:integration
+      coverage-file:
+        description: Coverage report(s) (lcov or cobertura) relative to working-directory.
+        type: string
+        default: coverage/lcov.info
+      coverage-threshold:
+        description: Minimum line coverage % (0 = report only; > 0 makes the report mandatory).
+        type: number
+        default: 0
+      build:
+        description: auto, required or off.
+        type: string
+        default: auto
+      build-script:
+        description: package.json script for building.
+        type: string
+        default: build
+      build-env:
+        description: Newline separated NON-SECRET KEY=VALUE variables for the build (e.g. VITE_API_URL=https://api.example.com).
+        type: string
+        default: ""
+      build-output:
+        description: Directory (relative to working-directory) uploaded as the build artifact, e.g. dist. Empty = no directory upload.
+        type: string
+        default: ""
+      npm-pack:
+        description: Create an npm package tarball (npm pack) and upload it.
+        type: boolean
+        default: false
+      scan-build-output:
+        description: Scan build-output with Gitleaks for secrets leaked into bundles.
+        type: boolean
+        default: false
+      quality-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      artifact-name:
+        description: Artifact name. Default <repository>-node.
+        type: string
+        default: ""
+      retention-days:
+        description: Artifact retention days.
+        type: number
+        default: 14
+      registry-url:
+        description: Private npm registry URL (token from the NODE_AUTH_TOKEN secret).
+        type: string
+        default: ""
+      registry-scope:
+        description: npm scope for the private registry.
+        type: string
+        default: ""
+      run-security-scan:
+        description: Run the security-scan workflow.
+        type: boolean
+        default: true
+      security-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      security-fail-on:
+        description: Blocking severities.
+        type: string
+        default: CRITICAL,HIGH
+      codeql:
+        description: auto (public repos), always or never.
+        type: string
+        default: auto
+      semgrep-config:
+        description: Semgrep rulesets.
+        type: string
+        default: p/default p/javascript p/typescript p/nodejs
+      title:
+        description: Summary title.
+        type: string
+        default: Node.js CI
+      runner:
+        description: Runner label or JSON array.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Build job timeout.
+        type: number
+        default: 30
+    secrets:
+      NODE_AUTH_TOKEN:
+        description: Token for the private npm registry.
+        required: false
+    outputs:
+      artifact-name:
+        description: Name of the uploaded build artifact.
+        value: ${{ jobs.build.outputs.artifact-name }}
+      coverage:
+        description: Line coverage percent.
+        value: ${{ jobs.build.outputs.coverage }}
+      package-manager:
+        description: Package manager that was used.
+        value: ${{ jobs.build.outputs.package-manager }}
+      security-result:
+        description: success or failure of the security scan.
+        value: ${{ jobs.security.outputs.result }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Lint, test & build
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: read  # install private dependencies from GitHub Packages
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      CI: "true"
+    outputs:
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
+      coverage: ${{ steps.coverage.outputs.coverage }}
+      package-manager: ${{ steps.node.outputs.package-manager }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+
+      - name: Validate inputs
+        uses: ashokjung/github-actions-platform/actions/validate-inputs@v1
+        with:
+          checks: |
+            choice|lint|${{ inputs.lint }}|auto,required,off
+            choice|format-check|${{ inputs.format-check }}|auto,required,off
+            choice|typecheck|${{ inputs.typecheck }}|auto,required,off
+            choice|test|${{ inputs.test }}|auto,required,off
+            choice|integration-test|${{ inputs.integration-test }}|auto,required,off
+            choice|build|${{ inputs.build }}|auto,required,off
+            choice|quality-mode|${{ inputs.quality-mode }}|blocking,warning
+            choice|security-mode|${{ inputs.security-mode }}|blocking,warning
+            number|coverage-threshold|${{ inputs.coverage-threshold }}|0|100
+            pattern|build-output|${{ inputs.build-output }}|(|[A-Za-z0-9._/-]+)
+
+      - id: meta
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: echo "artifact-name=${ARTIFACT_NAME:-${REPO_NAME}-node}" >> "$GITHUB_OUTPUT"
+
+      - id: node
+        uses: ashokjung/github-actions-platform/actions/setup-node-project@v1
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version-file }}
+          package-manager: ${{ inputs.package-manager }}
+          working-directory: ${{ inputs.working-directory }}
+          registry-url: ${{ inputs.registry-url }}
+          registry-scope: ${{ inputs.registry-scope }}
+
+      - name: Lint
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.lint }}
+          SCRIPT: ${{ inputs.lint-script }}
+        run: bash "$PLATFORM_ROOT/scripts/node_task.sh" Lint "$SCRIPT" "$MODE"
+
+      - name: Format check
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.format-check }}
+          SCRIPT: ${{ inputs.format-script }}
+        run: |
+          set -euo pipefail
+          has_script="$(SCRIPT_NAME="$SCRIPT" node -e 'const p=require("./package.json");process.stdout.write(p.scripts&&p.scripts[process.env.SCRIPT_NAME]?"yes":"no")')"
+          has_prettier=no
+          if compgen -G ".prettierrc*" >/dev/null || compgen -G "prettier.config.*" >/dev/null \
+             || node -e 'process.exit(require("./package.json").prettier?0:1)' 2>/dev/null; then
+            has_prettier=yes
+          fi
+          if [[ "$MODE" != off && "$has_script" == no && "$has_prettier" == yes ]]; then
+            echo "No '$SCRIPT' script; running prettier --check . (Prettier config found)"
+            case "$PM" in npm) npx --no-install prettier --check . ;; pnpm) pnpm exec prettier --check . ;; yarn) yarn prettier --check . ;; esac
+          else
+            bash "$PLATFORM_ROOT/scripts/node_task.sh" "Format check" "$SCRIPT" "$MODE"
+          fi
+
+      - name: Type check
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.typecheck }}
+          SCRIPT: ${{ inputs.typecheck-script }}
+        run: |
+          set -euo pipefail
+          has_script="$(SCRIPT_NAME="$SCRIPT" node -e 'const p=require("./package.json");process.stdout.write(p.scripts&&p.scripts[process.env.SCRIPT_NAME]?"yes":"no")')"
+          if [[ "$MODE" != off && "$has_script" == no && -f tsconfig.json ]]; then
+            echo "No '$SCRIPT' script; running tsc --noEmit (tsconfig.json found)"
+            case "$PM" in npm) npx --no-install tsc --noEmit ;; pnpm) pnpm exec tsc --noEmit ;; yarn) yarn tsc --noEmit ;; esac
+          else
+            bash "$PLATFORM_ROOT/scripts/node_task.sh" "Type check" "$SCRIPT" "$MODE"
+          fi
+
+      - id: tests
+        name: Unit tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.test }}
+          SCRIPT: ${{ inputs.test-script }}
+          TEST_ARGS: ${{ inputs.test-args }}
+        run: |
+          set -euo pipefail
+          mapfile -t extra < <(python3 -c 'import os,shlex,sys;sys.stdout.write("".join(a+"\n" for a in shlex.split(os.environ["TEST_ARGS"])))')
+          bash "$PLATFORM_ROOT/scripts/node_task.sh" "Unit tests" "$SCRIPT" "$MODE" "${extra[@]}"
+
+      - name: Integration tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.integration-test }}
+          SCRIPT: ${{ inputs.integration-test-script }}
+        run: bash "$PLATFORM_ROOT/scripts/node_task.sh" "Integration tests" "$SCRIPT" "$MODE"
+
+      - name: Test results
+        if: ${{ !cancelled() && inputs.test != 'off' }}
+        uses: ashokjung/github-actions-platform/actions/test-report@v1
+        with:
+          name: Unit tests
+          files: |
+            ${{ inputs.working-directory }}/junit.xml
+            ${{ inputs.working-directory }}/reports/junit*.xml
+            ${{ inputs.working-directory }}/test-results/**/*.xml
+
+      - id: coverage
+        name: Coverage gate
+        if: ${{ !cancelled() && inputs.test != 'off' && steps.tests.outcome == 'success' }}
+        uses: ashokjung/github-actions-platform/actions/coverage-gate@v1
+        with:
+          files: ${{ format('{0}/{1}', inputs.working-directory, inputs.coverage-file) }}
+          threshold: ${{ inputs.coverage-threshold }}
+          mode: ${{ inputs.quality-mode }}
+
+      - name: Build
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          MODE: ${{ inputs.build }}
+          SCRIPT: ${{ inputs.build-script }}
+          BUILD_ENV: ${{ inputs.build-env }}
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [[ -z "${line// /}" || "$line" == \#* ]] && continue
+            if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then echo "::error::build-env line is not KEY=VALUE: $line"; exit 1; fi
+            export "${line?}"
+          done <<< "$BUILD_ENV"
+          bash "$PLATFORM_ROOT/scripts/node_task.sh" Build "$SCRIPT" "$MODE"
+
+      - name: Check build output
+        if: inputs.build-output != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          OUT: ${{ inputs.build-output }}
+        run: |
+          if [[ ! -d "$OUT" ]] || [[ -z "$(ls -A "$OUT")" ]]; then
+            echo "::error title=Build output missing::'$OUT' does not exist or is empty. Set build-output to the directory your build writes (e.g. dist, build, dist/<app>/browser)."
+            exit 1
+          fi
+          du -sh "$OUT"
+
+      - name: Scan build output for secrets
+        if: inputs.scan-build-output && inputs.build-output != ''
+        uses: ashokjung/github-actions-platform/actions/secret-scan@v1
+        with:
+          scan-mode: dir
+          path: ${{ format('{0}/{1}', inputs.working-directory, inputs.build-output) }}
+          output-dir: bundle-scan
+
+      - name: npm pack
+        if: inputs.npm-pack
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/platform-pack"
+          npm pack --pack-destination "$RUNNER_TEMP/platform-pack"
+
+      - name: Upload build output
+        if: inputs.build-output != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}
+          path: ${{ format('{0}/{1}', inputs.working-directory, inputs.build-output) }}
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+
+      - name: Upload npm package
+        if: inputs.npm-pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}-package
+          path: ${{ runner.temp }}/platform-pack/*.tgz
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}-reports
+          retention-days: ${{ inputs.retention-days }}
+          path: |
+            ${{ inputs.working-directory }}/coverage/
+            ${{ inputs.working-directory }}/junit.xml
+            ${{ inputs.working-directory }}/reports/
+            ${{ inputs.working-directory }}/test-results/
+            bundle-scan/
+
+  security:
+    name: Security
+    if: inputs.run-security-scan
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    uses: ashokjung/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      codeql: ${{ inputs.codeql }}
+      codeql-languages: javascript-typescript
+      semgrep-config: ${{ inputs.semgrep-config }}
+      fail-on: ${{ inputs.security-fail-on }}
+      mode: ${{ inputs.security-mode }}
+      runner: ${{ inputs.runner }}
+      artifact-prefix: ${{ inputs.artifact-name || 'node' }}-security
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [build, security]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: ${{ inputs.title }} (Node ${{ inputs.node-version }})
+          needs-json: ${{ toJSON(needs) }}

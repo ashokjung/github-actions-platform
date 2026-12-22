@@ -1,0 +1,33 @@
+# Copy to .github/workflows/ci.yml in an Angular application.
+# Angular's test runner needs a headless browser and single-run flags in CI.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/frontend-ci.yml@v1
+    with:
+      framework: angular
+      node-version: "22"
+      build-output: dist/my-app/browser     # dist/<project-name>/browser
+      # Karma: "--watch=false --browsers=ChromeHeadless --code-coverage"
+      # Vitest-based Angular (v20+): "--watch=false --coverage"
+      test-args: --watch=false --browsers=ChromeHeadless --code-coverage
+      coverage-file: coverage/my-app/lcov.info
+      coverage-threshold: 60

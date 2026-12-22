@@ -1,0 +1,102 @@
+name: Setup Python project
+description: >
+  Installs Python, pip or Poetry with dependency caching, installs the
+  project's dependencies and returns the command prefix to run tools inside
+  the project environment ("" for pip, "poetry run" for Poetry).
+inputs:
+  python-version:
+    description: Python version, e.g. 3.12.
+    default: "3.12"
+  package-manager:
+    description: pip or poetry.
+    default: pip
+  working-directory:
+    description: Project directory.
+    default: "."
+  requirements-files:
+    description: Space-separated requirement files installed with pip when they exist.
+    default: requirements.txt requirements-dev.txt
+  install-command:
+    description: Overrides the default dependency installation command (runs in working-directory).
+    default: ""
+  poetry-version:
+    description: Poetry version.
+    default: "2.5.3"
+outputs:
+  run-prefix:
+    description: Prefix for running tools in the project environment.
+    value: ${{ steps.install.outputs.run-prefix }}
+  python-path:
+    description: Path of the Python interpreter.
+    value: ${{ steps.py.outputs.python-path }}
+runs:
+  using: composite
+  steps:
+    - name: Validate
+      shell: bash
+      env:
+        PLATFORM_CHECKS: |
+          choice|package-manager|${{ inputs.package-manager }}|pip,poetry
+          version|python-version|${{ inputs.python-version }}
+          path|working-directory|${{ inputs.working-directory }}|dir
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/validate_inputs.py"
+
+    - name: Install Poetry
+      if: inputs.package-manager == 'poetry'
+      shell: bash
+      env:
+        POETRY_VERSION: ${{ inputs.poetry-version }}
+      run: pipx install "poetry==${POETRY_VERSION}"
+
+    - id: py
+      name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: ${{ inputs.package-manager }}
+        cache-dependency-path: |
+          ${{ inputs.working-directory }}/requirements*.txt
+          ${{ inputs.working-directory }}/pyproject.toml
+          ${{ inputs.working-directory }}/poetry.lock
+
+    - id: install
+      name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PM: ${{ inputs.package-manager }}
+        REQ_FILES: ${{ inputs.requirements-files }}
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+        PYTHON_PATH: ${{ steps.py.outputs.python-path }}
+      run: |
+        set -euo pipefail
+        if [[ "$PM" == poetry ]]; then
+          [[ -f pyproject.toml ]] || { echo "::error::Poetry selected but no pyproject.toml in $(pwd)."; exit 1; }
+          [[ -f poetry.lock ]] || echo "::warning::No poetry.lock found; dependency versions are not reproducible. Commit poetry.lock."
+          poetry config virtualenvs.in-project true
+          poetry env use "$PYTHON_PATH"
+          echo "run-prefix=poetry run" >> "$GITHUB_OUTPUT"
+        else
+          python -m pip install --upgrade pip
+          echo "run-prefix=" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [[ -n "$INSTALL_COMMAND" ]]; then
+          echo "Running custom install command"
+          bash -c "$INSTALL_COMMAND"
+        elif [[ "$PM" == poetry ]]; then
+          poetry install --no-interaction
+        else
+          installed=0
+          for f in $REQ_FILES; do
+            if [[ -f "$f" ]]; then python -m pip install -r "$f"; installed=1; fi
+          done
+          if [[ $installed -eq 0 && -f pyproject.toml ]]; then
+            python -m pip install -e .
+            installed=1
+          fi
+          if [[ $installed -eq 0 ]]; then
+            echo "::error::No dependency definition found (looked for: $REQ_FILES, pyproject.toml). Set install-command if the project installs differently."
+            exit 1
+          fi
+        fi

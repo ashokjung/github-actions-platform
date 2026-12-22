@@ -1,0 +1,82 @@
+# Validates the platform itself on every push and pull request:
+# YAML lint, actionlint (+shellcheck), zizmor security audit, SHA-pinning
+# policy, shellcheck of scripts, Markdown lint and Python unit tests.
+name: Validate platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Workflow & YAML lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install linters (pinned)
+        run: |
+          set -euo pipefail
+          bash scripts/install_tool.sh actionlint
+          python3 -m venv "$RUNNER_TEMP/lint-venv"
+          "$RUNNER_TEMP/lint-venv/bin/pip" install --quiet zizmor==1.33.1 yamllint==1.38.0 pytest==9.2.0 pyyaml==6.0.5
+          echo "$RUNNER_TEMP/lint-venv/bin" >> "$GITHUB_PATH"
+
+      - name: yamllint
+        run: yamllint --strict --format github .
+
+      - name: actionlint (with shellcheck)
+        run: actionlint -color
+
+      - name: zizmor (GitHub Actions security audit)
+        run: zizmor --offline --config zizmor.yml --format github .github/workflows actions
+
+      - name: Third-party actions pinned to commit SHAs
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: python3 scripts/check_pinned_actions.py --allow-owner ashokjung --allow-owner your-github-username --allow-owner "$OWNER"
+
+      - name: shellcheck scripts
+        run: shellcheck scripts/*.sh
+
+      - name: docs/reference.md is generated from the YAML
+        run: python3 scripts/generate_docs.py --check
+
+      - name: Markdown lint
+        run: npx --yes markdownlint-cli2@0.25.0 "**/*.md" "#**/node_modules" "#examples/react-app/README.md"
+
+  unit-tests:
+    name: Script unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest==9.2.0 pyyaml==6.0.5
+      - run: python -m pytest -q tests/unit --junitxml=reports/unit.xml
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/test_report.py --files reports/unit.xml --name "Platform unit tests" --require

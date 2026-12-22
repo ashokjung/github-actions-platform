@@ -1,0 +1,17 @@
+# Platform default Gitleaks configuration: all built-in rules plus allowlists
+# for paths that legitimately contain fake credentials.
+# A repository can supply its own .gitleaks.toml (which may also extend this).
+title = "github-actions-platform default"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Lockfiles, generated files and test fixtures"
+paths = [
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+  '''(^|/)yarn\.lock$''',
+  '''(^|/)poetry\.lock$''',
+  '''(^|/)tests?/fixtures/''',
+]

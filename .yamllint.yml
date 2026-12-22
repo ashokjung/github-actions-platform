@@ -1,0 +1,21 @@
+extends: default
+ignore: |
+  **/node_modules/
+  examples/helm/*/templates/
+  samples/*/deploy/helm/*/templates/
+  **/pnpm-lock.yaml
+  .local-ci/
+  .platformvenv/
+rules:
+  line-length: disable
+  document-start: disable
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments-indentation: disable
+  comments:
+    min-spaces-from-content: 1
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1

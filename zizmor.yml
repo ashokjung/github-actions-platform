@@ -1,0 +1,17 @@
+# zizmor (GitHub Actions security linter) configuration.
+# https://docs.zizmor.sh/configuration/
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # The platform's own actions/workflows are versioned by its release
+        # process (v1 major tag + immutable vX.Y.Z tags). Consumers who want
+        # full immutability can pin them to a commit SHA instead.
+        "ashokjung/*": ref-pin
+        # Everything else must be pinned to a full commit SHA.
+        "*": hash-pin
+  # GitHub's `uses: $/...` self-repository syntax (July 2026) is not yet
+  # understood by actionlint 1.7.x, which this repository also enforces.
+  # Revisit when actionlint supports it (see docs/versioning.md).
+  self-repository:
+    disable: true

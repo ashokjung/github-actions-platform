@@ -1,0 +1,50 @@
+// Gradle init script injected by the platform's java-ci workflow:
+//   gradle build --init-script <platform>/configs/java/platform.init.gradle -Pplatform.quality=true
+//
+// * Applies JaCoCo to every Java project and produces an XML report after `test`
+//   (needed by the coverage gate). Projects that already apply it are untouched.
+// * When -Pplatform.quality=true, applies Checkstyle (core Gradle plugin) with the
+//   platform config unless the project already configures Checkstyle itself.
+//   -Pplatform.quality.ignoreFailures=true turns violations into warnings.
+//
+// SpotBugs/PMD for Gradle: apply the plugins in your own build (see docs/java.md);
+// the workflow runs whatever `check` depends on.
+def props = gradle.startParameter.projectProperties
+def qualityEnabled = (props['platform.quality'] ?: 'false').toBoolean()
+def ignoreQualityFailures = (props['platform.quality.ignoreFailures'] ?: 'false').toBoolean()
+def checkstyleConfigPath = props['platform.checkstyle.config']
+
+// Plugins must be applied to the Project object explicitly: inside an init
+// script a bare `apply plugin:` would target the Gradle object and fail.
+allprojects { p ->
+    p.plugins.withId('java') {
+        if (!p.plugins.hasPlugin('jacoco')) {
+            p.pluginManager.apply('jacoco')
+        }
+        p.tasks.matching { it.name == 'jacocoTestReport' }.configureEach {
+            reports {
+                xml.required = true
+                html.required = true
+            }
+        }
+        p.tasks.named('test').configure {
+            finalizedBy p.tasks.named('jacocoTestReport')
+        }
+
+        if (qualityEnabled && !p.plugins.hasPlugin('checkstyle')) {
+            p.pluginManager.apply('checkstyle')
+            def checkstyle = p.extensions.getByName('checkstyle')
+            checkstyle.toolVersion = '10.26.1'
+            checkstyle.ignoreFailures = ignoreQualityFailures
+            if (checkstyleConfigPath) {
+                checkstyle.configFile = new File(checkstyleConfigPath)
+            }
+            p.tasks.matching { it.name.startsWith('checkstyle') }.configureEach {
+                reports {
+                    xml.required = true
+                    html.required = true
+                }
+            }
+        }
+    }
+}

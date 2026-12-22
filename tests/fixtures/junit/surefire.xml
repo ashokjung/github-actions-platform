@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.ATest" tests="3" failures="1" errors="0" skipped="1">
+  <testcase classname="com.example.ATest" name="passes" time="0.01"/>
+  <testcase classname="com.example.ATest" name="fails" time="0.01"><failure message="expected 1">trace</failure></testcase>
+  <testcase classname="com.example.ATest" name="skipped" time="0"><skipped/></testcase>
+</testsuite>

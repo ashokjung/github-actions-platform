@@ -1,0 +1,94 @@
+name: Setup Java project
+description: >
+  Installs a JDK, configures Maven or Gradle with dependency caching (and
+  Gradle wrapper validation) and returns the build command to use
+  (./mvnw, mvn, ./gradlew or gradle).
+inputs:
+  java-version:
+    description: JDK version, e.g. 17, 21, 25.
+    default: "21"
+  distribution:
+    description: JDK distribution supported by actions/setup-java (temurin, zulu, corretto, microsoft, liberica, oracle, semeru).
+    default: temurin
+  build-tool:
+    description: maven or gradle.
+    default: maven
+  working-directory:
+    description: Directory containing pom.xml / build.gradle(.kts).
+    default: "."
+  gradle-version:
+    description: Gradle version to provision when the project has no gradlew wrapper. Empty = use the wrapper.
+    default: ""
+  maven-server-id:
+    description: >
+      Optional <server> id for a private Maven repository. Credentials are read
+      from the PACKAGE_REGISTRY_USERNAME / PACKAGE_REGISTRY_TOKEN environment
+      variables, which the calling workflow maps from secrets.
+    default: ""
+outputs:
+  build-command:
+    description: Command to invoke the build tool from the working directory.
+    value: ${{ steps.cmd.outputs.build-command }}
+runs:
+  using: composite
+  steps:
+    - name: Validate
+      shell: bash
+      env:
+        PLATFORM_CHECKS: |
+          choice|build-tool|${{ inputs.build-tool }}|maven,gradle
+          version|java-version|${{ inputs.java-version }}
+          path|working-directory|${{ inputs.working-directory }}|dir
+          pattern|distribution|${{ inputs.distribution }}|[a-z0-9-]+
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/validate_inputs.py"
+
+    - name: Set up JDK (Maven)
+      if: inputs.build-tool == 'maven'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        java-version: ${{ inputs.java-version }}
+        distribution: ${{ inputs.distribution }}
+        cache: maven
+        cache-dependency-path: ${{ inputs.working-directory }}/**/pom.xml
+        # Use only in case of the need to add a private Maven repository. The credentials are read from the PACKAGE_REGISTRY_USERNAME / PACKAGE_REGISTRY_TOKEN environment variables, which the calling workflow maps from secrets.
+        # server-id: ${{ inputs.maven-server-id || 'github' }}
+        # server-username: PACKAGE_REGISTRY_USERNAME
+        # server-password: PACKAGE_REGISTRY_TOKEN
+
+    - name: Set up JDK (Gradle)
+      if: inputs.build-tool == 'gradle'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        java-version: ${{ inputs.java-version }}
+        distribution: ${{ inputs.distribution }}
+
+    - name: Set up Gradle (cache + wrapper validation)
+      if: inputs.build-tool == 'gradle'
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      with:
+        gradle-version: ${{ inputs.gradle-version }}
+        add-job-summary: on-failure
+
+    - id: cmd
+      name: Resolve build command
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BUILD_TOOL: ${{ inputs.build-tool }}
+        GRADLE_VERSION: ${{ inputs.gradle-version }}
+      run: |
+        set -euo pipefail
+        if [[ "$BUILD_TOOL" == maven ]]; then
+          [[ -f pom.xml ]] || { echo "::error::No pom.xml in $(pwd). Set working-directory to the Maven project root."; exit 1; }
+          if [[ -f mvnw ]]; then chmod +x mvnw; cmd=./mvnw; else cmd=mvn; fi
+        else
+          if [[ ! -f build.gradle && ! -f build.gradle.kts && ! -f settings.gradle && ! -f settings.gradle.kts ]]; then
+            echo "::error::No Gradle build file in $(pwd). Set working-directory to the Gradle project root."; exit 1
+          fi
+          if [[ -f gradlew ]]; then chmod +x gradlew; cmd=./gradlew
+          elif [[ -n "$GRADLE_VERSION" ]]; then cmd=gradle
+          else echo "::error::No gradlew wrapper found. Commit the Gradle wrapper (recommended) or set the gradle-version input."; exit 1
+          fi
+        fi
+        echo "build-command=$cmd" >> "$GITHUB_OUTPUT"
+        echo "Build command: $cmd"

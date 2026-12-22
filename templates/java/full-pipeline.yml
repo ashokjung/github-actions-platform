@@ -1,0 +1,102 @@
+# End-to-end pipeline for a Spring Boot service:
+#   PR:          build + test + quality + security + image build & scan (no push)
+#   main:        ... + push image to GHCR + deploy to development
+#   tag v*.*.*:  ... + GitHub Release + deploy to production (environment approval)
+#
+# Prerequisites (Settings):
+#   * Environments "development" and "production" (add required reviewers to production).
+#   * Secret KUBECONFIG_B64 on each environment (base64 kubeconfig of a namespace-scoped service account).
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/java-ci.yml@v1
+    with:
+      java-version: "21"
+      build-tool: maven
+      coverage-threshold: 70
+      artifact-name: campaign-api-jar
+
+  image:
+    needs: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: your-github-username/github-actions-platform/.github/workflows/docker-build.yml@v1
+    with:
+      # Docker Hub: merges push <user>/<repo>:sha-<commit> + :<branch>;
+      # PRs from this repo push :pr-<number> (fork/Dependabot PRs: build + scan only).
+      registry: dockerhub
+      context: .
+      platforms: linux/amd64,linux/arm64
+      tag-latest: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, image]
+    permissions:
+      contents: write
+    uses: your-github-username/github-actions-platform/.github/workflows/release.yml@v1
+    with:
+      artifact-pattern: campaign-api-jar
+
+  deploy-dev:
+    if: github.ref == 'refs/heads/main'
+    needs: image
+    permissions:
+      contents: read
+      id-token: write
+    uses: your-github-username/github-actions-platform/.github/workflows/deploy-helm.yml@v1
+    with:
+      environment: development
+      chart: deploy/helm/campaign-api
+      values-files: deploy/helm/campaign-api/values-dev.yaml
+      release-name: campaign-api
+      namespace: campaign-dev
+      image-repository: ${{ needs.image.outputs.image }}
+      image-digest: ${{ needs.image.outputs.digest }}
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+
+  deploy-prod:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [image, release]
+    permissions:
+      contents: read
+      id-token: write
+    uses: your-github-username/github-actions-platform/.github/workflows/deploy-helm.yml@v1
+    with:
+      environment: production
+      chart: deploy/helm/campaign-api
+      values-files: deploy/helm/campaign-api/values-prod.yaml
+      release-name: campaign-api
+      namespace: campaign-prod
+      image-repository: ${{ needs.image.outputs.image }}
+      image-digest: ${{ needs.image.outputs.digest }}
+      # health-check-url: https://campaign.example.com/actuator/health
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}

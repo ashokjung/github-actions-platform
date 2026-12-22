@@ -1,0 +1,471 @@
+# Reusable Java CI: Maven or Gradle -> compile -> unit/integration tests ->
+# JaCoCo coverage gate -> Checkstyle / SpotBugs / PMD -> package -> artifacts
+# -> security scans (Gitleaks, Semgrep, Trivy, CodeQL, Dependency Review,
+# optional OWASP Dependency-Check) -> consolidated summary.
+#
+# Consumer usage (see templates/java/ci.yml):
+#
+#   jobs:
+#     ci:
+#       permissions: { contents: read, security-events: write, actions: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/java-ci.yml@v1
+#       with:
+#         java-version: "21"
+#         build-tool: maven
+name: Java CI
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: JDK version (17, 21, 25, ...).
+        type: string
+        default: "21"
+      java-distribution:
+        description: JDK distribution for actions/setup-java.
+        type: string
+        default: temurin
+      build-tool:
+        description: maven or gradle.
+        type: string
+        default: maven
+      gradle-version:
+        description: Gradle version when the project has no wrapper. Empty = use ./gradlew.
+        type: string
+        default: ""
+      working-directory:
+        description: Directory containing pom.xml or build.gradle(.kts).
+        type: string
+        default: "."
+      build-args:
+        description: Extra arguments for the build tool, e.g. "-Pci -pl service-a -am" or "-Pprofile=ci".
+        type: string
+        default: ""
+      run-tests:
+        description: Run unit tests (with JaCoCo coverage).
+        type: boolean
+        default: true
+      run-integration-tests:
+        description: "Run integration tests (Maven: failsafe during verify; Gradle: the integrationTest task)."
+        type: boolean
+        default: false
+      coverage-threshold:
+        description: Minimum line coverage % (0 = report only).
+        type: number
+        default: 0
+      run-quality:
+        description: Run static analysis (Checkstyle, SpotBugs, optional PMD).
+        type: boolean
+        default: true
+      quality-mode:
+        description: blocking (violations fail the build) or warning.
+        type: string
+        default: blocking
+      checkstyle-config:
+        description: "platform (default rules), project (use the project's own plugin config) or a path to a checkstyle.xml in the repository."
+        type: string
+        default: platform
+      run-spotbugs:
+        description: Run SpotBugs (Maven). For Gradle apply the SpotBugs plugin in the build.
+        type: boolean
+        default: true
+      run-pmd:
+        description: Run PMD (Maven).
+        type: boolean
+        default: false
+      run-security-scan:
+        description: Run the security-scan workflow.
+        type: boolean
+        default: true
+      security-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      security-fail-on:
+        description: Blocking severities for security gates.
+        type: string
+        default: CRITICAL,HIGH
+      codeql:
+        description: auto (public repos), always or never.
+        type: string
+        default: auto
+      run-owasp-dependency-check:
+        description: Run OWASP Dependency-Check (Maven only; strongly recommended to provide NVD_API_KEY).
+        type: boolean
+        default: false
+      maven-server-id:
+        description: Server id of a private Maven repository (credentials from PACKAGE_REGISTRY_USERNAME / PACKAGE_REGISTRY_TOKEN secrets).
+        type: string
+        default: ""
+      package-artifact:
+        description: Upload the built JAR/WAR files as a workflow artifact.
+        type: boolean
+        default: true
+      artifact-name:
+        description: Artifact name. Default <repository>-java.
+        type: string
+        default: ""
+      artifact-path:
+        description: Newline separated globs of files to upload (relative to the repository root). Default target/*.jar|war or build/libs/*.jar|war, uploaded flat (no directories) so docker-build.yml can COPY build-artifact/*.jar.
+        type: string
+        default: ""
+      retention-days:
+        description: Artifact retention in days.
+        type: number
+        default: 14
+      runner:
+        description: Runner label, or JSON array of labels for self-hosted runners.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Build job timeout.
+        type: number
+        default: 30
+    secrets:
+      PACKAGE_REGISTRY_USERNAME:
+        description: Username for a private Maven repository.
+        required: false
+      PACKAGE_REGISTRY_TOKEN:
+        description: Token/password for a private Maven repository.
+        required: false
+      NVD_API_KEY:
+        description: NVD API key for OWASP Dependency-Check (free from nvd.nist.gov).
+        required: false
+    outputs:
+      artifact-name:
+        description: Name of the uploaded build artifact.
+        value: ${{ jobs.build.outputs.artifact-name }}
+      version:
+        description: Project version reported by the build tool.
+        value: ${{ jobs.build.outputs.version }}
+      coverage:
+        description: Line coverage percent.
+        value: ${{ jobs.build.outputs.coverage }}
+      security-result:
+        description: success or failure of the security scan.
+        value: ${{ jobs.security.outputs.result }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Maven plugins invoked by coordinates, so consumer POMs need no changes.
+  JACOCO_PLUGIN: org.jacoco:jacoco-maven-plugin:0.8.16
+  CHECKSTYLE_PLUGIN: org.apache.maven.plugins:maven-checkstyle-plugin:3.6.0
+  SPOTBUGS_PLUGIN: com.github.spotbugs:spotbugs-maven-plugin:4.10.5.0
+  PMD_PLUGIN: org.apache.maven.plugins:maven-pmd-plugin:3.28.0
+  OWASP_PLUGIN: org.owasp:dependency-check-maven:12.1.0
+
+jobs:
+  build:
+    name: Build, test & analyse
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: read  # install private dependencies from GitHub Packages
+    env:
+      PACKAGE_REGISTRY_USERNAME: ${{ secrets.PACKAGE_REGISTRY_USERNAME }}
+      PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+    outputs:
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
+      version: ${{ steps.version.outputs.version }}
+      coverage: ${{ steps.coverage.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: platform
+        uses: ashokjung/github-actions-platform/actions/platform-context@v1
+
+      - name: Validate inputs
+        uses: ashokjung/github-actions-platform/actions/validate-inputs@v1
+        with:
+          checks: |
+            choice|build-tool|${{ inputs.build-tool }}|maven,gradle
+            choice|quality-mode|${{ inputs.quality-mode }}|blocking,warning
+            choice|security-mode|${{ inputs.security-mode }}|blocking,warning
+            number|coverage-threshold|${{ inputs.coverage-threshold }}|0|100
+            number|retention-days|${{ inputs.retention-days }}|1|90
+            path|working-directory|${{ inputs.working-directory }}|dir
+
+      - id: meta
+        name: Resolve settings
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CHECKSTYLE_CONFIG: ${{ inputs.checkstyle-config }}
+          WD: ${{ inputs.working-directory }}
+          BUILD_TOOL: ${{ inputs.build-tool }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        run: |
+          set -euo pipefail
+          name="${ARTIFACT_NAME:-${REPO_NAME}-java}"
+          case "$CHECKSTYLE_CONFIG" in
+            platform) cs="$PLATFORM_ROOT/configs/java/checkstyle.xml" ;;
+            project)  cs="" ;;
+            *) [[ -f "$GITHUB_WORKSPACE/$CHECKSTYLE_CONFIG" ]] || { echo "::error::checkstyle-config '$CHECKSTYLE_CONFIG' not found"; exit 1; }
+               cs="$GITHUB_WORKSPACE/$CHECKSTYLE_CONFIG" ;;
+          esac
+          # Default: the packaging step copies the JAR/WAR files flat into this
+          # directory, so the artifact has no target/ or build/libs/ levels.
+          paths="${ARTIFACT_PATH:-$RUNNER_TEMP/java-artifact}"
+          {
+            echo "artifact-name=$name"
+            echo "checkstyle=$cs"
+            echo "artifact-paths<<EOF_PATHS"
+            echo "$paths"
+            echo "EOF_PATHS"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: java
+        uses: ashokjung/github-actions-platform/actions/setup-java-project@v1
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: ${{ inputs.java-distribution }}
+          build-tool: ${{ inputs.build-tool }}
+          working-directory: ${{ inputs.working-directory }}
+          gradle-version: ${{ inputs.gradle-version }}
+          maven-server-id: ${{ inputs.maven-server-id }}
+
+      - id: build
+        name: Build (${{ inputs.build-tool }})
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ steps.java.outputs.build-command }}
+          BUILD_TOOL: ${{ inputs.build-tool }}
+          RUN_TESTS: ${{ inputs.run-tests }}
+          RUN_IT: ${{ inputs.run-integration-tests }}
+          RUN_QUALITY: ${{ inputs.run-quality }}
+          QUALITY_MODE: ${{ inputs.quality-mode }}
+          RUN_SPOTBUGS: ${{ inputs.run-spotbugs }}
+          RUN_PMD: ${{ inputs.run-pmd }}
+          CHECKSTYLE_PATH: ${{ steps.meta.outputs.checkstyle }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          set -euo pipefail
+          read -ra extra <<< "$BUILD_ARGS"
+          fail=true; [[ "$QUALITY_MODE" == warning ]] && fail=false
+          if [[ "$BUILD_TOOL" == maven ]]; then
+            args=(-B -ntp)
+            goals=()
+            if [[ "$RUN_TESTS" == true ]]; then goals+=("${JACOCO_PLUGIN}:prepare-agent"); else args+=(-DskipTests); fi
+            [[ "$RUN_IT" == true ]] || args+=(-DskipITs)
+            goals+=(verify)
+            [[ "$RUN_TESTS" == true ]] && goals+=("${JACOCO_PLUGIN}:report")
+            if [[ "$RUN_QUALITY" == true ]]; then
+              goals+=("${CHECKSTYLE_PLUGIN}:check")
+              args+=("-Dcheckstyle.failOnViolation=$fail" -Dcheckstyle.consoleOutput=true -Dcheckstyle.violationSeverity=error)
+              [[ -n "$CHECKSTYLE_PATH" ]] && args+=("-Dcheckstyle.config.location=$CHECKSTYLE_PATH")
+              if [[ "$RUN_SPOTBUGS" == true ]]; then
+                goals+=("${SPOTBUGS_PLUGIN}:check")
+                args+=("-Dspotbugs.failOnError=$fail" -Dspotbugs.xmlOutput=true "-Dspotbugs.excludeFilterFile=$PLATFORM_ROOT/configs/java/spotbugs-exclude.xml")
+              fi
+              if [[ "$RUN_PMD" == true ]]; then
+                goals+=("${PMD_PLUGIN}:check")
+                args+=("-Dpmd.failOnViolation=$fail" -Dpmd.printFailingErrors=true)
+              fi
+            fi
+            echo "+ $CMD ${args[*]} ${goals[*]} ${extra[*]}"
+            "$CMD" "${args[@]}" "${goals[@]}" "${extra[@]}"
+          else
+            args=(--no-daemon --stacktrace --init-script "$PLATFORM_ROOT/configs/java/platform.init.gradle")
+            tasks=(build)
+            [[ "$RUN_TESTS" == true ]] || args+=(-x test)
+            [[ "$RUN_IT" == true ]] && tasks+=(integrationTest)
+            if [[ "$RUN_QUALITY" == true ]]; then
+              ignore=false; [[ "$fail" == false ]] && ignore=true
+              args+=(-Pplatform.quality=true "-Pplatform.quality.ignoreFailures=$ignore")
+              [[ -n "$CHECKSTYLE_PATH" ]] && args+=("-Pplatform.checkstyle.config=$CHECKSTYLE_PATH")
+            fi
+            echo "+ $CMD ${args[*]} ${tasks[*]} ${extra[*]}"
+            "$CMD" "${args[@]}" "${tasks[@]}" "${extra[@]}"
+          fi
+
+      - id: version
+        name: Read project version
+        if: steps.build.outcome == 'success'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ steps.java.outputs.build-command }}
+          BUILD_TOOL: ${{ inputs.build-tool }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_TOOL" == maven ]]; then
+            v="$("$CMD" -B -ntp -q -DforceStdout help:evaluate -Dexpression=project.version 2>/dev/null | tail -1 || true)"
+          else
+            v="$("$CMD" --no-daemon -q properties 2>/dev/null | awk -F': ' '/^version:/{print $2; exit}' || true)"
+          fi
+          v="${v:-unspecified}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Project version: $v"
+
+      - name: Test results
+        if: ${{ !cancelled() && inputs.run-tests }}
+        uses: ashokjung/github-actions-platform/actions/test-report@v1
+        with:
+          name: Unit & integration tests
+          files: |
+            ${{ inputs.working-directory }}/**/target/surefire-reports/TEST-*.xml
+            ${{ inputs.working-directory }}/**/target/failsafe-reports/TEST-*.xml
+            ${{ inputs.working-directory }}/**/build/test-results/**/*.xml
+
+      - id: coverage
+        name: Coverage gate
+        if: ${{ !cancelled() && inputs.run-tests && steps.build.outcome == 'success' }}
+        uses: ashokjung/github-actions-platform/actions/coverage-gate@v1
+        with:
+          files: |
+            ${{ inputs.working-directory }}/**/target/site/jacoco/jacoco.xml
+            ${{ inputs.working-directory }}/**/build/reports/jacoco/test/jacocoTestReport.xml
+          threshold: ${{ inputs.coverage-threshold }}
+          mode: ${{ inputs.quality-mode }}
+
+      - name: Static analysis summary
+        if: ${{ !cancelled() && inputs.run-quality }}
+        env:
+          WD: ${{ inputs.working-directory }}
+          MODE: ${{ inputs.quality-mode }}
+        run: python3 "$PLATFORM_ROOT/scripts/quality_report.py" --base "$WD" --mode "$MODE"
+
+      - name: Collect JAR/WAR files
+        if: inputs.package-artifact && steps.build.outcome == 'success' && inputs.artifact-path == ''
+        env:
+          WD: ${{ inputs.working-directory }}
+          BUILD_TOOL: ${{ inputs.build-tool }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          out="$RUNNER_TEMP/java-artifact"
+          rm -rf "$out" && mkdir -p "$out"
+          wd="${WD%/}"
+          if [[ "$BUILD_TOOL" == maven ]]; then
+            candidates=("$wd"/**/target/*.jar "$wd"/**/target/*.war)
+          else
+            candidates=("$wd"/**/build/libs/*.jar "$wd"/**/build/libs/*.war)
+          fi
+          for f in ${candidates[@]+"${candidates[@]}"}; do
+            case "${f##*/}" in *-sources.jar|*-javadoc.jar|*-plain.jar|original-*.jar) continue ;; esac
+            if [[ -e "$out/${f##*/}" ]]; then
+              echo "::warning title=Duplicate artifact name::${f##*/} is produced by more than one module; keeping $f"
+            fi
+            cp "$f" "$out/"
+            echo "Collected $f"
+          done
+
+      - name: Upload build artifact
+        if: inputs.package-artifact && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}
+          path: ${{ steps.meta.outputs.artifact-paths }}
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}-reports
+          retention-days: ${{ inputs.retention-days }}
+          path: |
+            ${{ inputs.working-directory }}/**/target/surefire-reports/
+            ${{ inputs.working-directory }}/**/target/failsafe-reports/
+            ${{ inputs.working-directory }}/**/target/site/jacoco/
+            ${{ inputs.working-directory }}/**/target/checkstyle-result.xml
+            ${{ inputs.working-directory }}/**/target/spotbugsXml.xml
+            ${{ inputs.working-directory }}/**/target/pmd.xml
+            ${{ inputs.working-directory }}/**/build/reports/
+            ${{ inputs.working-directory }}/**/build/test-results/
+
+  owasp-dependency-check:
+    name: OWASP Dependency-Check
+    if: inputs.run-owasp-dependency-check && inputs.build-tool == 'maven'
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+      PACKAGE_REGISTRY_USERNAME: ${{ secrets.PACKAGE_REGISTRY_USERNAME }}
+      PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+      - id: java
+        uses: ashokjung/github-actions-platform/actions/setup-java-project@v1
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: ${{ inputs.java-distribution }}
+          build-tool: maven
+          working-directory: ${{ inputs.working-directory }}
+          maven-server-id: ${{ inputs.maven-server-id }}
+      - id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache NVD data
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/owasp/dependency-check-data
+          key: owasp-nvd-${{ steps.week.outputs.week }}
+          restore-keys: owasp-nvd-
+      - name: Dependency-Check
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ steps.java.outputs.build-command }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NVD_API_KEY}" ]]; then
+            echo "::warning::NVD_API_KEY secret not set: the NVD download will be very slow and may be rate limited."
+          fi
+          "$CMD" -B -ntp "${OWASP_PLUGIN}:aggregate" -Dformats=JSON,SARIF,HTML -DfailBuildOnCVSS=11 \
+            -DnvdApiKeyEnvironmentVariable=NVD_API_KEY -DprettyPrint=true
+      - name: Gate
+        env:
+          WD: ${{ inputs.working-directory }}
+          FAIL_ON: ${{ inputs.security-fail-on }}
+          MODE: ${{ inputs.security-mode }}
+        run: |
+          python3 "$PLATFORM_ROOT/scripts/security_gate.py" --tool dependency-check \
+            --input "$WD/target/dependency-check-report.json" --name "OWASP Dependency-Check" --fail-on "$FAIL_ON" --mode "$MODE"
+      - if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ inputs.artifact-name || 'java' }}-owasp-dependency-check
+          path: ${{ inputs.working-directory }}/target/dependency-check-report.*
+
+  security:
+    name: Security
+    if: inputs.run-security-scan
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    uses: ashokjung/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      codeql: ${{ inputs.codeql }}
+      codeql-languages: java-kotlin
+      codeql-build-mode: none
+      fail-on: ${{ inputs.security-fail-on }}
+      mode: ${{ inputs.security-mode }}
+      runner: ${{ inputs.runner }}
+      artifact-prefix: ${{ inputs.artifact-name || 'java' }}-security
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [build, owasp-dependency-check, security]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: Java CI (${{ inputs.build-tool }}, JDK ${{ inputs.java-version }})
+          needs-json: ${{ toJSON(needs) }}

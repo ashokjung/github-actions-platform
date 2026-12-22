@@ -1,0 +1,59 @@
+name: SBOM (Syft)
+description: Generates SPDX and CycloneDX software bills of materials for a directory or container image with Syft and uploads them as an artifact.
+inputs:
+  target:
+    description: >
+      What to catalogue: a directory (dir:./app or ./app), a local Docker image
+      (docker:name:tag) or a registry image (registry:ghcr.io/owner/app@sha256:...).
+    default: "."
+  name:
+    description: Base name of the SBOM files.
+    default: sbom
+  output-dir:
+    description: Directory for SBOM files.
+    default: sbom
+  artifact-name:
+    description: Upload the SBOMs as this workflow artifact. Empty = no upload.
+    default: ""
+  retention-days:
+    description: Artifact retention in days.
+    default: "30"
+outputs:
+  spdx:
+    description: Path of the SPDX JSON SBOM.
+    value: ${{ steps.sbom.outputs.spdx }}
+  cyclonedx:
+    description: Path of the CycloneDX JSON SBOM.
+    value: ${{ steps.sbom.outputs.cyclonedx }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/install_tool.sh" syft
+
+    - id: sbom
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        NAME: ${{ inputs.name }}
+        OUT: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$OUT"
+        syft scan "$TARGET" --quiet \
+          -o "spdx-json=$OUT/$NAME.spdx.json" \
+          -o "cyclonedx-json=$OUT/$NAME.cdx.json"
+        packages="$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1])).get("packages",[])))' "$OUT/$NAME.spdx.json")"
+        echo "SBOM for $TARGET: $packages packages" | tee -a "$GITHUB_STEP_SUMMARY"
+        {
+          echo "spdx=$OUT/$NAME.spdx.json"
+          echo "cyclonedx=$OUT/$NAME.cdx.json"
+        } >> "$GITHUB_OUTPUT"
+
+    - if: inputs.artifact-name != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.output-dir }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error

@@ -1,0 +1,12 @@
+# Minimal local Semgrep rules used by the action tests (no registry download needed).
+rules:
+  - id: python-eval-user-input
+    languages: [python]
+    severity: ERROR
+    message: eval() on dynamic input allows arbitrary code execution
+    pattern: eval(...)
+  - id: python-subprocess-shell-true
+    languages: [python]
+    severity: WARNING
+    message: subprocess with shell=True
+    pattern: subprocess.$FUNC(..., shell=True, ...)

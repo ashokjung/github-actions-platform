@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Default SpotBugs exclusions. Spring/Jakarta DI patterns trigger EI_EXPOSE_REP*
+  on almost every bean, which hides real findings; they are excluded here.
+  Pass your own file with the spotbugs-exclude input.
+-->
+<FindBugsFilter>
+  <Match>
+    <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+  </Match>
+  <Match>
+    <Source name="~.*/generated-sources/.*"/>
+  </Match>
+</FindBugsFilter>

@@ -1,0 +1,300 @@
+# Reusable frontend CI for React, Angular, Vue and plain JS/TS apps
+# (Vite, Webpack, Angular CLI ...). Builds on nodejs-ci (lint, format,
+# type check, unit tests, coverage, build, security) and adds:
+#   * framework presets for the build output directory,
+#   * a Gitleaks scan of the built bundle (catches secrets baked into JS),
+#   * optional Playwright end-to-end tests,
+#   * the static build uploaded as an artifact ready for docker/static hosting.
+#
+#   jobs:
+#     ci:
+#       permissions: { contents: read, security-events: write, actions: read, packages: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/frontend-ci.yml@v1
+#       with:
+#         framework: react
+name: Frontend CI
+
+on:
+  workflow_call:
+    inputs:
+      framework:
+        description: react, angular, vue or generic (sets the default build-output).
+        type: string
+        default: react
+      node-version:
+        description: Node.js version.
+        type: string
+        default: "22"
+      node-version-file:
+        description: .nvmrc / .node-version path relative to the repository root.
+        type: string
+        default: ""
+      package-manager:
+        description: auto, npm, pnpm or yarn.
+        type: string
+        default: auto
+      working-directory:
+        description: Directory containing package.json.
+        type: string
+        default: "."
+      lint:
+        description: auto, required or off.
+        type: string
+        default: auto
+      lint-script:
+        description: Lint script.
+        type: string
+        default: lint
+      format-script:
+        description: Format check script.
+        type: string
+        default: format:check
+      typecheck-script:
+        description: Type check script.
+        type: string
+        default: typecheck
+      format-check:
+        description: auto, required or off.
+        type: string
+        default: auto
+      typecheck:
+        description: auto, required or off.
+        type: string
+        default: auto
+      test:
+        description: auto, required or off.
+        type: string
+        default: auto
+      test-script:
+        description: Unit test script.
+        type: string
+        default: test
+      test-args:
+        description: Extra arguments for the unit test script (e.g. "--coverage" or "--watch=false --code-coverage" for Angular).
+        type: string
+        default: ""
+      coverage-file:
+        description: Coverage report relative to working-directory.
+        type: string
+        default: coverage/lcov.info
+      coverage-threshold:
+        description: Minimum line coverage %.
+        type: number
+        default: 0
+      build-script:
+        description: Production build script.
+        type: string
+        default: build
+      build-env:
+        description: Newline separated NON-SECRET KEY=VALUE build variables (VITE_*, NG_APP_* ...). Everything here becomes public in the bundle.
+        type: string
+        default: ""
+      build-output:
+        description: Build output directory relative to working-directory. Empty = framework preset (react/vue/generic dist; angular must be set, e.g. dist/my-app/browser).
+        type: string
+        default: ""
+      run-e2e:
+        description: Run Playwright end-to-end tests.
+        type: boolean
+        default: false
+      e2e-script:
+        description: package.json script that runs Playwright.
+        type: string
+        default: test:e2e
+      playwright-browsers:
+        description: Space separated browsers to install (chromium firefox webkit).
+        type: string
+        default: chromium
+      quality-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      artifact-name:
+        description: Artifact name for the static build. Default <repository>-web.
+        type: string
+        default: ""
+      retention-days:
+        description: Artifact retention days.
+        type: number
+        default: 14
+      registry-url:
+        description: Private npm registry URL.
+        type: string
+        default: ""
+      run-security-scan:
+        description: Run the security-scan workflow.
+        type: boolean
+        default: true
+      security-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      security-fail-on:
+        description: Blocking severities.
+        type: string
+        default: CRITICAL,HIGH
+      codeql:
+        description: auto (public repos), always or never.
+        type: string
+        default: auto
+      runner:
+        description: Runner label or JSON array.
+        type: string
+        default: ubuntu-latest
+    secrets:
+      NODE_AUTH_TOKEN:
+        description: Token for the private npm registry.
+        required: false
+    outputs:
+      artifact-name:
+        description: Name of the static build artifact.
+        value: ${{ jobs.ci.outputs.artifact-name }}
+      coverage:
+        description: Line coverage percent.
+        value: ${{ jobs.ci.outputs.coverage }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preset:
+    name: Framework preset
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      build-output: ${{ steps.preset.outputs.build-output }}
+      artifact-name: ${{ steps.preset.outputs.artifact-name }}
+    steps:
+      - id: preset
+        env:
+          FRAMEWORK: ${{ inputs.framework }}
+          OUT: ${{ inputs.build-output }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          case "$FRAMEWORK" in
+            react|vue|generic) default=dist ;;
+            angular)
+              if [[ -z "$OUT" ]]; then
+                echo "::error::framework=angular needs build-output (Angular writes to dist/<project-name>/browser)."; exit 1
+              fi
+              default="" ;;
+            *) echo "::error::framework must be react, angular, vue or generic (got '$FRAMEWORK')"; exit 1 ;;
+          esac
+          echo "build-output=${OUT:-$default}" >> "$GITHUB_OUTPUT"
+          echo "artifact-name=${ARTIFACT_NAME:-${REPO_NAME}-web}" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: Build
+    needs: preset
+    permissions:
+      contents: read
+      packages: read  # install private dependencies from GitHub Packages
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    uses: ashokjung/github-actions-platform/.github/workflows/nodejs-ci.yml@v1
+    with:
+      node-version: ${{ inputs.node-version }}
+      node-version-file: ${{ inputs.node-version-file }}
+      package-manager: ${{ inputs.package-manager }}
+      working-directory: ${{ inputs.working-directory }}
+      lint: ${{ inputs.lint }}
+      lint-script: ${{ inputs.lint-script }}
+      format-script: ${{ inputs.format-script }}
+      typecheck-script: ${{ inputs.typecheck-script }}
+      format-check: ${{ inputs.format-check }}
+      typecheck: ${{ inputs.typecheck }}
+      test: ${{ inputs.test }}
+      test-script: ${{ inputs.test-script }}
+      test-args: ${{ inputs.test-args }}
+      coverage-file: ${{ inputs.coverage-file }}
+      coverage-threshold: ${{ inputs.coverage-threshold }}
+      build: required
+      build-script: ${{ inputs.build-script }}
+      build-env: ${{ inputs.build-env }}
+      build-output: ${{ needs.preset.outputs.build-output }}
+      scan-build-output: true
+      quality-mode: ${{ inputs.quality-mode }}
+      artifact-name: ${{ needs.preset.outputs.artifact-name }}
+      retention-days: ${{ inputs.retention-days }}
+      registry-url: ${{ inputs.registry-url }}
+      run-security-scan: ${{ inputs.run-security-scan }}
+      security-mode: ${{ inputs.security-mode }}
+      security-fail-on: ${{ inputs.security-fail-on }}
+      codeql: ${{ inputs.codeql }}
+      title: Frontend CI (${{ inputs.framework }})
+      runner: ${{ inputs.runner }}
+    secrets:
+      NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+
+  e2e:
+    name: E2E (Playwright)
+    if: inputs.run-e2e
+    needs: preset
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read  # install private dependencies from GitHub Packages
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+      - id: node
+        uses: ashokjung/github-actions-platform/actions/setup-node-project@v1
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version-file }}
+          package-manager: ${{ inputs.package-manager }}
+          working-directory: ${{ inputs.working-directory }}
+          registry-url: ${{ inputs.registry-url }}
+      - name: Install Playwright browsers
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          BROWSERS: ${{ inputs.playwright-browsers }}
+        run: |
+          set -euo pipefail
+          read -ra browsers <<< "$BROWSERS"
+          case "$PM" in
+            npm)  npx --no-install playwright install --with-deps "${browsers[@]}" ;;
+            pnpm) pnpm exec playwright install --with-deps "${browsers[@]}" ;;
+            yarn) yarn playwright install --with-deps "${browsers[@]}" ;;
+          esac
+      - name: Run end-to-end tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+          SCRIPT: ${{ inputs.e2e-script }}
+        run: bash "$PLATFORM_ROOT/scripts/node_task.sh" "E2E tests" "$SCRIPT" required
+      - name: Upload Playwright report
+        if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ needs.preset.outputs.artifact-name }}-playwright
+          retention-days: ${{ inputs.retention-days }}
+          path: |
+            ${{ inputs.working-directory }}/playwright-report/
+            ${{ inputs.working-directory }}/test-results/
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [preset, ci, e2e]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: Frontend CI (${{ inputs.framework }})
+          needs-json: ${{ toJSON(needs) }}

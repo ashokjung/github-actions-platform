@@ -1,0 +1,76 @@
+name: Detect changed projects (monorepo)
+description: >
+  Computes which monorepo projects are affected by a push or pull request,
+  including projects that depend on a changed shared library, and returns a
+  build matrix per project type. Requires a checkout with fetch-depth 0.
+inputs:
+  config:
+    description: Path of the monorepo config JSON.
+    default: .github/platform-monorepo.json
+  force-all:
+    description: Treat every project as affected (e.g. for scheduled or release builds).
+    default: "false"
+outputs:
+  any:
+    description: true when at least one project is affected.
+    value: ${{ steps.detect.outputs.any }}
+  all:
+    description: JSON list of affected project names.
+    value: ${{ steps.detect.outputs.all }}
+  matrix-java:
+    description: Matrix JSON of affected java projects ({"include":[{"name":..,"path":..}]}).
+    value: ${{ steps.detect.outputs.matrix-java || '{"include":[]}' }}
+  has-java:
+    description: true when at least one java project is affected.
+    value: ${{ steps.detect.outputs.has-java || 'false' }}
+  matrix-python:
+    description: Matrix JSON of affected python projects ({"include":[{"name":..,"path":..}]}).
+    value: ${{ steps.detect.outputs.matrix-python || '{"include":[]}' }}
+  has-python:
+    description: true when at least one python project is affected.
+    value: ${{ steps.detect.outputs.has-python || 'false' }}
+  matrix-dotnet:
+    description: Matrix JSON of affected dotnet projects ({"include":[{"name":..,"path":..}]}).
+    value: ${{ steps.detect.outputs.matrix-dotnet || '{"include":[]}' }}
+  has-dotnet:
+    description: true when at least one dotnet project is affected.
+    value: ${{ steps.detect.outputs.has-dotnet || 'false' }}
+  matrix-nodejs:
+    description: Matrix JSON of affected nodejs projects ({"include":[{"name":..,"path":..}]}).
+    value: ${{ steps.detect.outputs.matrix-nodejs || '{"include":[]}' }}
+  has-nodejs:
+    description: true when at least one nodejs project is affected.
+    value: ${{ steps.detect.outputs.has-nodejs || 'false' }}
+  matrix-frontend:
+    description: Matrix JSON of affected frontend projects ({"include":[{"name":..,"path":..}]}).
+    value: ${{ steps.detect.outputs.matrix-frontend || '{"include":[]}' }}
+  has-frontend:
+    description: true when at least one frontend project is affected.
+    value: ${{ steps.detect.outputs.has-frontend || 'false' }}
+  outputs-json:
+    description: All outputs (matrix-<type>, has-<type>) as one JSON object.
+    value: ${{ toJSON(steps.detect.outputs) }}
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        FORCE_ALL: ${{ inputs.force-all }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        args=(--config "$CONFIG")
+        if [[ "$FORCE_ALL" == "true" ]]; then
+          args+=(--all)
+        elif [[ "$EVENT_NAME" == pull_request* ]]; then
+          args+=(--base "$PR_BASE" --head HEAD)
+        elif [[ "$EVENT_NAME" == push ]]; then
+          args+=(--base "${PUSH_BEFORE:-}" --head HEAD)
+        else
+          args+=(--all)
+        fi
+        python3 "$GITHUB_ACTION_PATH/../../scripts/detect_changes.py" "${args[@]}"

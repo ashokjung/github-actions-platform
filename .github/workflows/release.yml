@@ -1,0 +1,158 @@
+# Reusable release workflow: validates a semantic-version tag, collects build
+# artifacts produced earlier in the same workflow run, writes SHA256 checksums
+# and creates (or updates) the GitHub Release with generated release notes.
+#
+#   on:
+#     push:
+#       tags: ["v*.*.*"]
+#   jobs:
+#     ci:      { uses: .../java-ci.yml@v1, ... }
+#     release:
+#       needs: ci
+#       permissions: { contents: write }
+#       uses: ashokjung/github-actions-platform/.github/workflows/release.yml@v1
+#       with:
+#         artifact-pattern: ${{ needs.ci.outputs.artifact-name }}
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to release. Default = the pushed tag (github.ref_name).
+        type: string
+        default: ""
+      artifact-pattern:
+        description: Glob of artifact names from this run to attach (e.g. "my-app-*"). Empty = no assets.
+        type: string
+        default: ""
+      generate-notes:
+        description: Generate release notes from merged pull requests.
+        type: boolean
+        default: true
+      notes-file:
+        description: Optional Markdown file with release notes (prepended to generated notes).
+        type: string
+        default: ""
+      draft:
+        description: Create the release as a draft.
+        type: boolean
+        default: false
+      prerelease:
+        description: "auto (tags with a pre-release suffix such as -rc.1), always or never."
+        type: string
+        default: auto
+      make-latest:
+        description: Mark as the latest release (true, false or legacy).
+        type: string
+        default: "true"
+    outputs:
+      tag:
+        description: Released tag.
+        value: ${{ jobs.release.outputs.tag }}
+      url:
+        description: Release URL.
+        value: ${{ jobs.release.outputs.url }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: GitHub Release
+    if: ${{ !startsWith(github.event_name, 'pull_request') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # create the GitHub Release and upload its assets
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      url: ${{ steps.release.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: validate
+        name: Validate tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ -z "$INPUT_TAG" && "$REF_TYPE" != tag ]]; then
+            echo "::error::Not triggered by a tag push. Pass the 'tag' input or trigger on push: tags."; exit 1
+          fi
+          semver='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          [[ "$tag" =~ $semver ]] || { echo "::error::Tag '$tag' is not a semantic version (vMAJOR.MINOR.PATCH[-pre])."; exit 1; }
+          pre=false
+          case "$PRERELEASE" in
+            always) pre=true ;;
+            auto) [[ -n "${BASH_REMATCH[4]}" ]] && pre=true ;;
+            never) ;;
+            *) echo "::error::prerelease must be auto, always or never"; exit 1 ;;
+          esac
+          { echo "tag=$tag"; echo "prerelease=$pre"; } >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts
+        if: inputs.artifact-pattern != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: release-assets
+          merge-multiple: false
+
+      - name: Package assets and checksums
+        if: inputs.artifact-pattern != ''
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          shopt -s nullglob
+          for dir in release-assets/*/; do
+            name="$(basename "$dir")"
+            files=("$dir"*)
+            if [[ ${#files[@]} -eq 1 && -f "${files[0]}" ]]; then
+              cp "${files[0]}" dist/
+            else
+              (cd "$dir" && zip -qr "../../dist/${name}.zip" .)
+            fi
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          ls -l dist
+
+      - id: release
+        name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          PRE: ${{ steps.validate.outputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+          GENERATE: ${{ inputs.generate-notes }}
+          NOTES_FILE: ${{ inputs.notes-file }}
+          LATEST: ${{ inputs.make-latest }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; uploading assets."
+            (( ${#assets[@]} )) && gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            args=(--verify-tag --title "$TAG")
+            [[ "$GENERATE" == true ]] && args+=(--generate-notes)
+            [[ -n "$NOTES_FILE" ]] && args+=(--notes-file "$NOTES_FILE")
+            [[ "$GENERATE" != true && -z "$NOTES_FILE" ]] && args+=(--notes "Release $TAG")
+            [[ "$PRE" == true ]] && args+=(--prerelease)
+            [[ "$DRAFT" == true ]] && args+=(--draft)
+            [[ "$PRE" != true ]] && args+=("--latest=$LATEST")
+            gh release create "$TAG" "${args[@]}" "${assets[@]}"
+          fi
+          url="$(gh release view "$TAG" --json url -q .url)"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "### 🚀 Released [$TAG]($url)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,85 @@
+name: Secret scan (Gitleaks)
+description: >
+  Detects committed credentials (API tokens, cloud keys, private keys,
+  passwords) with Gitleaks. Supports a baseline of accepted findings and a
+  repository-specific .gitleaks.toml. Writes a redacted SARIF report.
+inputs:
+  scan-mode:
+    description: git (scan commit history; checkout with fetch-depth 0) or dir (scan the working tree only).
+    default: git
+  path:
+    description: Repository or directory to scan, relative to the workspace.
+    default: "."
+  log-opts:
+    description: git log options for scan-mode=git, e.g. "base..head" to scan only a pull request's commits.
+    default: ""
+  config:
+    description: Gitleaks config file. Empty = .gitleaks.toml in the repository root if present, otherwise the platform default.
+    default: ""
+  baseline:
+    description: Baseline report of accepted findings. Empty = .gitleaks-baseline.json if present.
+    default: ""
+  fail-on-findings:
+    description: Fail the step when secrets are found.
+    default: "true"
+  output-dir:
+    description: Directory for reports.
+    default: security-reports
+outputs:
+  findings:
+    description: Number of findings.
+    value: ${{ steps.gate.outputs.total }}
+  result:
+    description: pass, warn or fail.
+    value: ${{ steps.gate.outputs.result }}
+  report:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/install_tool.sh" gitleaks
+
+    - id: scan
+      shell: bash
+      env:
+        MODE: ${{ inputs.scan-mode }}
+        SCAN_PATH: ${{ inputs.path }}
+        LOG_OPTS: ${{ inputs.log-opts }}
+        CONFIG: ${{ inputs.config }}
+        BASELINE: ${{ inputs.baseline }}
+        OUT: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$OUT"
+        report="$OUT/gitleaks.sarif"
+        args=(--redact --no-banner --report-format sarif --report-path "$report" --exit-code 0)
+        if [[ -z "$CONFIG" ]]; then
+          if [[ -f .gitleaks.toml ]]; then CONFIG=.gitleaks.toml
+          else CONFIG="$GITHUB_ACTION_PATH/../../configs/security/gitleaks.toml"; fi
+        fi
+        args+=(--config "$CONFIG")
+        if [[ -z "$BASELINE" && -f .gitleaks-baseline.json ]]; then BASELINE=.gitleaks-baseline.json; fi
+        [[ -n "$BASELINE" ]] && args+=(--baseline-path "$BASELINE")
+        case "$MODE" in
+          git)
+            if [[ "$(git -C "$SCAN_PATH" rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" && -z "$LOG_OPTS" ]]; then
+              echo "::warning::Shallow clone: only the fetched commits are scanned. Use fetch-depth: 0 for a full-history scan."
+            fi
+            [[ -n "$LOG_OPTS" ]] && args+=(--log-opts "$LOG_OPTS")
+            gitleaks git "${args[@]}" "$SCAN_PATH" ;;
+          dir) gitleaks dir "${args[@]}" "$SCAN_PATH" ;;
+          *) echo "::error::scan-mode must be git or dir"; exit 1 ;;
+        esac
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+
+    - id: gate
+      shell: bash
+      env:
+        REPORT: ${{ steps.scan.outputs.report }}
+        FAIL: ${{ inputs.fail-on-findings }}
+      run: |
+        mode=blocking; [[ "$FAIL" == "true" ]] || mode=warning
+        python3 "$GITHUB_ACTION_PATH/../../scripts/security_gate.py" --tool gitleaks --input "$REPORT" \
+          --name "Secrets (Gitleaks)" --fail-on CRITICAL --warn-on none --mode "$mode"

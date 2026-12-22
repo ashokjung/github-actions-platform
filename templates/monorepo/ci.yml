@@ -1,0 +1,102 @@
+# Monorepo CI: build/test only the projects affected by a change (including
+# dependents of changed shared libraries), but always scan the whole repository.
+# Requires .github/platform-monorepo.json (see examples/monorepo/).
+name: Monorepo CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"   # weekly full build
+
+permissions: {}
+
+concurrency:
+  group: mono-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      has-java: ${{ steps.detect.outputs.has-java }}
+      matrix-java: ${{ steps.detect.outputs.matrix-java }}
+      has-python: ${{ steps.detect.outputs.has-python }}
+      matrix-python: ${{ steps.detect.outputs.matrix-python }}
+      has-frontend: ${{ steps.detect.outputs.has-frontend }}
+      matrix-frontend: ${{ steps.detect.outputs.matrix-frontend }}
+    steps:
+      - uses: your-github-username/github-actions-platform/actions/secure-checkout@v1
+        with:
+          fetch-depth: 0
+      - id: detect
+        uses: your-github-username/github-actions-platform/actions/detect-changes@v1
+        with:
+          force-all: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+  java:
+    needs: changes
+    if: needs.changes.outputs.has-java == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix-java) }}
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/java-ci.yml@v1
+    with:
+      working-directory: ${{ matrix.path }}
+      artifact-name: ${{ matrix.name }}
+      run-security-scan: false   # repository-wide scan below
+
+  python:
+    needs: changes
+    if: needs.changes.outputs.has-python == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix-python) }}
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/python-ci.yml@v1
+    with:
+      working-directory: ${{ matrix.path }}
+      artifact-name: ${{ matrix.name }}
+      run-security-scan: false
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.has-frontend == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix-frontend) }}
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/frontend-ci.yml@v1
+    with:
+      working-directory: ${{ matrix.path }}
+      framework: ${{ matrix.framework || 'react' }}
+      build-output: ${{ matrix.build-output || '' }}
+      artifact-name: ${{ matrix.name }}
+      run-security-scan: false
+
+  # Mandatory: never filtered by change detection.
+  security:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      codeql-languages: java-kotlin,python,javascript-typescript

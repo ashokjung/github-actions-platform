@@ -1,0 +1,32 @@
+name: Secure checkout
+description: >
+  actions/checkout with safe defaults: credentials are NOT persisted in
+  .git/config (so later steps and uploaded artifacts cannot leak the token),
+  and a configurable history depth for scanners that need git history.
+inputs:
+  fetch-depth:
+    description: Number of commits to fetch. 0 = full history (needed by gitleaks history scans and change detection).
+    default: "1"
+  ref:
+    description: Ref to check out. Defaults to the event's ref.
+    default: ""
+  path:
+    description: Relative path to place the repository.
+    default: ""
+  submodules:
+    description: "false, true or recursive."
+    default: "false"
+  lfs:
+    description: Download Git LFS files.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: ${{ inputs.fetch-depth }}
+        ref: ${{ inputs.ref }}
+        path: ${{ inputs.path }}
+        submodules: ${{ inputs.submodules }}
+        lfs: ${{ inputs.lfs }}

@@ -1,0 +1,32 @@
+# Copy to .github/workflows/ci.yml in a .NET repository.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/dotnet-ci.yml@v1
+    with:
+      global-json-file: global.json      # or dotnet-version: 10.0.x
+      project: MyApplication.sln
+      coverage-threshold: 70
+      publish-project: src/MyApi/MyApi.csproj
+      # treat-warnings-as-errors: true
+      # nuget-source-url: https://nuget.pkg.github.com/your-github-username/index.json
+    # secrets:
+    #   NUGET_AUTH_TOKEN: ${{ secrets.NUGET_AUTH_TOKEN }}

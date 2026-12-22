@@ -1,0 +1,5 @@
+# Changes to the platform's interfaces and security controls need owner review.
+*                          @ashokjung
+/.github/workflows/        @ashokjung
+/actions/                  @ashokjung
+/scripts/install_tool.sh   @ashokjung

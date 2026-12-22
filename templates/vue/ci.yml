@@ -1,0 +1,28 @@
+# Copy to .github/workflows/ci.yml in a Vue (Vite) application.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/frontend-ci.yml@v1
+    with:
+      framework: vue
+      typecheck-script: type-check   # create-vue names it "type-check"
+      test-script: test:unit
+      test-args: --coverage --run

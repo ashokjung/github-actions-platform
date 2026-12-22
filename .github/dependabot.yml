@@ -1,0 +1,30 @@
+# Keeps every pinned commit SHA current (Dependabot updates the SHA and the
+# trailing "# vX.Y.Z" comment together) and the example apps' dependencies.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/actions/*"]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /examples/python-fastapi
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: npm
+    directories: ["/examples/nodejs-api", "/examples/react-app"]
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+    groups:
+      npm:
+        patterns: ["*"]
+  - package-ecosystem: maven
+    directory: /examples/java-springboot
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: nuget
+    directory: /examples/dotnet-api
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }

@@ -1,0 +1,36 @@
+name: Pipeline summary
+description: >
+  Renders one consolidated summary table from the `needs` context of a final
+  job and (optionally) fails when any stage failed, so a single check can be
+  required in branch protection.
+inputs:
+  title:
+    description: Summary heading.
+    default: Pipeline summary
+  needs-json:
+    description: Pass toJSON(needs).
+    required: true
+  extra:
+    description: Extra Markdown appended to the summary.
+    default: ""
+  fail-on-failure:
+    description: Exit 1 when any stage failed or was cancelled.
+    default: "true"
+outputs:
+  result:
+    description: success or failure.
+    value: ${{ steps.summary.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: summary
+      shell: bash
+      env:
+        NEEDS_JSON: ${{ inputs.needs-json }}
+        SUMMARY_TITLE: ${{ inputs.title }}
+        SUMMARY_EXTRA: ${{ inputs.extra }}
+        FAIL: ${{ inputs.fail-on-failure }}
+      run: |
+        args=()
+        [[ "$FAIL" == "true" ]] && args+=(--fail-on-failure)
+        python3 "$GITHUB_ACTION_PATH/../../scripts/generate_summary.py" "${args[@]}"

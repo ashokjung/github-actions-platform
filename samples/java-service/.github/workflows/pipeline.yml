@@ -1,0 +1,110 @@
+# Java service pipeline built entirely from github-actions-platform.
+#
+#   pull request  -> build, test, coverage, Checkstyle/SpotBugs, security scans, image build + scan (no push)
+#   push to main  -> the same + push image to GHCR + deploy to "development" (if DEPLOY_ENABLED)
+#   tag v1.2.3    -> the same + GitHub Release (JAR + checksums) + deploy to "production" (approval)
+#
+# Replace "your-github-username" with your GitHub username (or run the platform's bootstrap.sh).
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # 1. Build, test, quality gates, security scans
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/java-ci.yml@v1
+    with:
+      java-version: "21"
+      build-tool: maven
+      coverage-threshold: 70          # fail below 70% line coverage
+      quality-mode: blocking          # use "warning" while cleaning up a legacy codebase
+      run-pmd: false
+      artifact-name: java-service-jar
+    # secrets:
+    #   NVD_API_KEY: ${{ secrets.NVD_API_KEY }}   # only with run-owasp-dependency-check: true
+
+  # 2. Package the tested JAR into an image, scan it, push it (never on PRs)
+  image:
+    needs: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: your-github-username/github-actions-platform/.github/workflows/docker-build.yml@v1
+    with:
+      # Docker Hub: merges push <user>/<repo>:sha-<commit> + :<branch>;
+      # PRs from this repo push :pr-<number> (fork/Dependabot PRs: build + scan only).
+      registry: dockerhub
+      context: .
+      artifact-name: java-service-jar   # reuse the JAR built by "ci" (build once)
+      artifact-path: build-artifact
+      platforms: linux/amd64,linux/arm64
+      tag-latest: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # 3. GitHub Release on version tags
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, image]
+    permissions:
+      contents: write
+    uses: your-github-username/github-actions-platform/.github/workflows/release.yml@v1
+    with:
+      artifact-pattern: java-service-jar
+
+  # 4. Deployments (enable with repository variable DEPLOY_ENABLED=true once a cluster exists)
+  deploy-dev:
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    needs: image
+    permissions:
+      contents: read
+      id-token: write
+    uses: your-github-username/github-actions-platform/.github/workflows/deploy-helm.yml@v1
+    with:
+      environment: development
+      chart: deploy/helm/campaign-api
+      values-files: deploy/helm/campaign-api/values-dev.yaml
+      release-name: java-service
+      namespace: java-service-dev
+      image-repository: ${{ needs.image.outputs.image }}
+      image-digest: ${{ needs.image.outputs.digest }}
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+
+  deploy-prod:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.DEPLOY_ENABLED == 'true'
+    needs: [image, release]
+    permissions:
+      contents: read
+      id-token: write
+    uses: your-github-username/github-actions-platform/.github/workflows/deploy-helm.yml@v1
+    with:
+      environment: production
+      chart: deploy/helm/campaign-api
+      values-files: deploy/helm/campaign-api/values-prod.yaml
+      release-name: java-service
+      namespace: java-service-prod
+      image-repository: ${{ needs.image.outputs.image }}
+      image-digest: ${{ needs.image.outputs.digest }}
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}

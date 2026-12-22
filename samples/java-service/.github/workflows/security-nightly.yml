@@ -1,0 +1,20 @@
+# Nightly repository-wide security scan: new CVEs are published even when the code doesn't change.
+name: Security (nightly)
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      codeql-languages: java-kotlin
+      gitleaks-scan-mode: git   # full git history

@@ -1,0 +1,141 @@
+name: Trivy scan
+description: >
+  Scans a filesystem (dependencies + IaC/Dockerfile misconfiguration) or a
+  container image (OS packages + application dependencies) with Trivy, writes
+  JSON + SARIF reports and enforces a severity gate.
+inputs:
+  scan-type:
+    description: fs, image, config or rootfs.
+    default: fs
+  target:
+    description: Path (fs/config/rootfs) or image reference (image).
+    default: "."
+  scanners:
+    description: Comma list of Trivy scanners. Empty = vuln,misconfig for fs, vuln for image, misconfig for config.
+    default: ""
+  fail-on:
+    description: Comma list of blocking severities or none.
+    default: CRITICAL,HIGH
+  warn-on:
+    description: Comma list of severities reported as warnings.
+    default: MEDIUM
+  mode:
+    description: blocking or warning.
+    default: blocking
+  ignore-unfixed:
+    description: Ignore vulnerabilities without a published fix.
+    default: "true"
+  ignorefile:
+    description: Path of a .trivyignore file. Empty = .trivyignore in the repository root if present.
+    default: ""
+  skip-dirs:
+    description: Comma list of directories to skip (fs scans).
+    default: node_modules,.git
+  offline-scan:
+    description: >
+      Whether Trivy may fetch remote metadata while scanning (for example parent
+      POMs and BOMs from Maven Central that are not in ~/.m2). auto = scan online
+      and, if that fails (e.g. HTTP 429 rate limits on shared runners), retry once
+      offline with a warning; true = always offline; false = always online, fail
+      on errors. Offline scans may miss dependencies declared only in remote parents.
+    default: auto
+  name:
+    description: Label used for report files and the summary.
+    default: trivy-fs
+  output-dir:
+    description: Directory for reports.
+    default: security-reports
+outputs:
+  result:
+    description: pass, warn or fail.
+    value: ${{ steps.gate.outputs.result }}
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+  offline:
+    description: true if the vulnerability scan ran offline (requested, or fallen back to), else false.
+    value: ${{ steps.scan.outputs.offline }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/install_tool.sh" trivy
+
+    - id: date
+      shell: bash
+      run: echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache vulnerability database
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/trivy
+        key: trivy-db-${{ runner.os }}-${{ steps.date.outputs.today }}
+        restore-keys: trivy-db-${{ runner.os }}-
+
+    - id: scan
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan-type }}
+        TARGET: ${{ inputs.target }}
+        SCANNERS: ${{ inputs.scanners }}
+        IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        IGNOREFILE: ${{ inputs.ignorefile }}
+        SKIP_DIRS: ${{ inputs.skip-dirs }}
+        OFFLINE_SCAN: ${{ inputs.offline-scan }}
+        NAME: ${{ inputs.name }}
+        OUT: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$OUT"
+        if [[ -z "$SCANNERS" ]]; then
+          case "$SCAN_TYPE" in
+            fs|rootfs) SCANNERS=vuln,misconfig ;;
+            image) SCANNERS=vuln ;;
+            config) SCANNERS=misconfig ;;
+            *) echo "::error::scan-type must be fs, image, config or rootfs"; exit 1 ;;
+          esac
+        fi
+        args=(--format json --output "$OUT/$NAME.json" --exit-code 0 --quiet)
+        [[ "$SCAN_TYPE" == config ]] || args+=(--scanners "$SCANNERS")
+        [[ "$IGNORE_UNFIXED" == "true" && "$SCANNERS" == *vuln* ]] && args+=(--ignore-unfixed)
+        if [[ -z "$IGNOREFILE" && -f .trivyignore ]]; then IGNOREFILE=.trivyignore; fi
+        [[ -n "$IGNOREFILE" ]] && args+=(--ignorefile "$IGNOREFILE")
+        case "$OFFLINE_SCAN" in
+          auto|true|false) ;;
+          *) echo "::error::offline-scan must be auto, true or false"; exit 1 ;;
+        esac
+        # Remote metadata is only fetched by the vuln scanner.
+        [[ "$SCANNERS" == *vuln* ]] || OFFLINE_SCAN=false
+        if [[ "$SCAN_TYPE" == fs || "$SCAN_TYPE" == config ]]; then
+          [[ -n "$SKIP_DIRS" ]] && args+=(--skip-dirs "$SKIP_DIRS")
+        fi
+        offline=false
+        if [[ "$OFFLINE_SCAN" == true ]]; then
+          offline=true
+          trivy "$SCAN_TYPE" "${args[@]}" --offline-scan "$TARGET"
+        elif [[ "$OFFLINE_SCAN" == auto ]]; then
+          if ! trivy "$SCAN_TYPE" "${args[@]}" "$TARGET"; then
+            echo "::warning title=Trivy (${NAME})::Online scan failed (see the error above, e.g. a registry rate limit). Retrying offline: dependencies declared only in remote parent POMs/BOMs may be missed."
+            offline=true
+            trivy "$SCAN_TYPE" "${args[@]}" --offline-scan "$TARGET"
+          fi
+        else
+          trivy "$SCAN_TYPE" "${args[@]}" "$TARGET"
+        fi
+        trivy convert --format sarif --output "$OUT/$NAME.sarif" "$OUT/$NAME.json"
+        trivy convert --format table "$OUT/$NAME.json" || true
+        {
+          echo "json=$OUT/$NAME.json"
+          echo "sarif=$OUT/$NAME.sarif"
+          echo "offline=$offline"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: gate
+      shell: bash
+      env:
+        REPORT: ${{ steps.scan.outputs.json }}
+        NAME: ${{ inputs.name }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        WARN_ON: ${{ inputs.warn-on }}
+        MODE: ${{ inputs.mode }}
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/security_gate.py" --tool trivy --input "$REPORT" --name "Trivy ($NAME)" --fail-on "$FAIL_ON" --warn-on "$WARN_ON" --mode "$MODE"

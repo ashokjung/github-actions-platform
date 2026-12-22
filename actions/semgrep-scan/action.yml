@@ -1,0 +1,78 @@
+name: SAST (Semgrep)
+description: >
+  Runs Semgrep OSS (no account or token required) with registry rulesets
+  and/or local rule files, writes SARIF + JSON reports and enforces a
+  severity gate. Honours .semgrepignore in the repository.
+inputs:
+  config:
+    description: >
+      Space-separated Semgrep configs: registry rulesets (p/default, p/java,
+      p/python, p/csharp, p/javascript, p/typescript, p/owasp-top-ten ...) or
+      paths to local rule files/directories.
+    default: p/default
+  exclude-rules:
+    description: >
+      Space-separated Semgrep rule IDs to skip (passed as --exclude-rule).
+      Prefer nosemgrep comments or .semgrepignore for single findings.
+    default: ""
+  path:
+    description: Directory to scan, relative to the workspace.
+    default: "."
+  fail-on:
+    description: Comma list of blocking severities (CRITICAL,HIGH,MEDIUM,LOW) or none.
+    default: CRITICAL,HIGH
+  mode:
+    description: blocking or warning.
+    default: blocking
+  output-dir:
+    description: Directory for reports.
+    default: security-reports
+  semgrep-version:
+    description: Semgrep version installed from PyPI.
+    default: "1.190.0"
+outputs:
+  result:
+    description: pass, warn or fail.
+    value: ${{ steps.gate.outputs.result }}
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+runs:
+  using: composite
+  steps:
+    - name: Install Semgrep
+      shell: bash
+      env:
+        SEMGREP_VERSION: ${{ inputs.semgrep-version }}
+      run: |
+        set -euo pipefail
+        python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+        "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"
+
+    - id: scan
+      shell: bash
+      env:
+        CONFIGS: ${{ inputs.config }}
+        EXCLUDE_RULES: ${{ inputs.exclude-rules }}
+        SCAN_PATH: ${{ inputs.path }}
+        OUT: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$OUT"
+        args=()
+        for c in $CONFIGS; do args+=(--config "$c"); done
+        for r in $EXCLUDE_RULES; do args+=(--exclude-rule "$r"); done
+        "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan "${args[@]}" \
+          --metrics=off --disable-version-check --quiet \
+          --sarif-output="$OUT/semgrep.sarif" --json-output="$OUT/semgrep.json" \
+          "$SCAN_PATH"
+        echo "sarif=$OUT/semgrep.sarif" >> "$GITHUB_OUTPUT"
+        echo "json=$OUT/semgrep.json" >> "$GITHUB_OUTPUT"
+
+    - id: gate
+      shell: bash
+      env:
+        REPORT: ${{ steps.scan.outputs.json }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        MODE: ${{ inputs.mode }}
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/security_gate.py" --tool semgrep --input "$REPORT" --name "SAST (Semgrep)" --fail-on "$FAIL_ON" --mode "$MODE"

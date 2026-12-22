@@ -1,0 +1,394 @@
+# Reusable Python CI: pip or Poetry -> Ruff lint -> format check (Ruff/Black)
+# -> mypy -> pytest + coverage gate -> wheel/sdist -> security scans -> summary.
+# Works for FastAPI, Flask, Django and generic packages.
+#
+#   jobs:
+#     ci:
+#       permissions: { contents: read, security-events: write, actions: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/python-ci.yml@v1
+#       with:
+#         python-version: "3.12"
+#         package-manager: pip
+name: Python CI
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version.
+        type: string
+        default: "3.12"
+      package-manager:
+        description: pip or poetry.
+        type: string
+        default: pip
+      working-directory:
+        description: Project directory.
+        type: string
+        default: "."
+      requirements-files:
+        description: Space separated requirement files installed with pip (when present).
+        type: string
+        default: requirements.txt requirements-dev.txt
+      install-command:
+        description: Custom dependency install command (overrides the defaults).
+        type: string
+        default: ""
+      run-lint:
+        description: Run Ruff linting (platform config is used when the project has none).
+        type: boolean
+        default: true
+      format-check:
+        description: "Formatting check: ruff, black or none."
+        type: string
+        default: ruff
+      run-type-check:
+        description: Run mypy.
+        type: boolean
+        default: true
+      mypy-targets:
+        description: Space separated paths passed to mypy.
+        type: string
+        default: "."
+      quality-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      run-tests:
+        description: Run pytest.
+        type: boolean
+        default: true
+      test-path:
+        description: Space separated test paths for pytest.
+        type: string
+        default: tests
+      test-args:
+        description: Extra pytest arguments, e.g. "-m 'not integration' -x".
+        type: string
+        default: ""
+      coverage-source:
+        description: Package/directory measured by pytest-cov.
+        type: string
+        default: "."
+      coverage-threshold:
+        description: Minimum line coverage % (0 = report only).
+        type: number
+        default: 0
+      run-integration-tests:
+        description: Run integration-test-command after unit tests.
+        type: boolean
+        default: false
+      integration-test-command:
+        description: Command for integration tests (runs inside the project environment).
+        type: string
+        default: pytest -m integration
+      build-package:
+        description: Build wheel + sdist (python -m build / poetry build) and upload them.
+        type: boolean
+        default: false
+      artifact-name:
+        description: Artifact name. Default <repository>-python.
+        type: string
+        default: ""
+      retention-days:
+        description: Artifact retention days.
+        type: number
+        default: 14
+      run-security-scan:
+        description: Run the security-scan workflow.
+        type: boolean
+        default: true
+      security-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      security-fail-on:
+        description: Blocking severities.
+        type: string
+        default: CRITICAL,HIGH
+      codeql:
+        description: auto (public repos), always or never.
+        type: string
+        default: auto
+      runner:
+        description: Runner label or JSON array.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Build job timeout.
+        type: number
+        default: 30
+    secrets:
+      PIP_INDEX_URL:
+        description: Private package index URL (may embed credentials).
+        required: false
+      PIP_EXTRA_INDEX_URL:
+        description: Additional private index URL.
+        required: false
+      POETRY_HTTP_BASIC_PRIVATE_USERNAME:
+        description: Poetry credentials for a source named "private".
+        required: false
+      POETRY_HTTP_BASIC_PRIVATE_PASSWORD:
+        description: Poetry credentials for a source named "private".
+        required: false
+    outputs:
+      artifact-name:
+        description: Name of the uploaded package artifact (when build-package is true).
+        value: ${{ jobs.build.outputs.artifact-name }}
+      coverage:
+        description: Line coverage percent.
+        value: ${{ jobs.build.outputs.coverage }}
+      security-result:
+        description: success or failure of the security scan.
+        value: ${{ jobs.security.outputs.result }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Lint, test & package
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    env:
+      PIP_INDEX_URL: ${{ secrets.PIP_INDEX_URL }}
+      PIP_EXTRA_INDEX_URL: ${{ secrets.PIP_EXTRA_INDEX_URL }}
+      POETRY_HTTP_BASIC_PRIVATE_USERNAME: ${{ secrets.POETRY_HTTP_BASIC_PRIVATE_USERNAME }}
+      POETRY_HTTP_BASIC_PRIVATE_PASSWORD: ${{ secrets.POETRY_HTTP_BASIC_PRIVATE_PASSWORD }}
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    outputs:
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
+      coverage: ${{ steps.coverage.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+
+      - name: Validate inputs
+        uses: ashokjung/github-actions-platform/actions/validate-inputs@v1
+        with:
+          checks: |
+            choice|format-check|${{ inputs.format-check }}|ruff,black,none
+            choice|quality-mode|${{ inputs.quality-mode }}|blocking,warning
+            choice|security-mode|${{ inputs.security-mode }}|blocking,warning
+            number|coverage-threshold|${{ inputs.coverage-threshold }}|0|100
+            number|retention-days|${{ inputs.retention-days }}|1|90
+
+      - id: meta
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: echo "artifact-name=${ARTIFACT_NAME:-${REPO_NAME}-python}" >> "$GITHUB_OUTPUT"
+
+      - id: py
+        uses: ashokjung/github-actions-platform/actions/setup-python-project@v1
+        with:
+          python-version: ${{ inputs.python-version }}
+          package-manager: ${{ inputs.package-manager }}
+          working-directory: ${{ inputs.working-directory }}
+          requirements-files: ${{ inputs.requirements-files }}
+          install-command: ${{ inputs.install-command }}
+
+      - name: Ensure quality and test tools
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          NEED_RUFF: ${{ inputs.run-lint || inputs.format-check == 'ruff' }}
+          NEED_BLACK: ${{ inputs.format-check == 'black' }}
+          NEED_MYPY: ${{ inputs.run-type-check }}
+          NEED_PYTEST: ${{ inputs.run-tests }}
+          NEED_BUILD: ${{ inputs.build-package && inputs.package-manager == 'pip' }}
+        run: |
+          set -euo pipefail
+          read -ra run <<< "$RUN"
+          req="$PLATFORM_ROOT/configs/python/tool-requirements.txt"
+          pin() { grep -E "^$1==" "$req" | head -1; }
+          missing=()
+          has() { "${run[@]}" python -c "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('$1') else 1)"; }
+          [[ "$NEED_RUFF" == true ]] && ! has ruff && missing+=("$(pin ruff)")
+          [[ "$NEED_BLACK" == true ]] && ! has black && missing+=("$(pin black)")
+          [[ "$NEED_MYPY" == true ]] && ! has mypy && missing+=("$(pin mypy)")
+          if [[ "$NEED_PYTEST" == true ]]; then
+            has pytest || missing+=("$(pin pytest)")
+            has pytest_cov || missing+=("$(pin pytest-cov)")
+          fi
+          [[ "$NEED_BUILD" == true ]] && ! has build && missing+=("$(pin build)")
+          if (( ${#missing[@]} )); then
+            echo "Installing platform-pinned tools not provided by the project: ${missing[*]}"
+            "${run[@]}" python -m pip install "${missing[@]}"
+          else
+            echo "All required tools are provided by the project."
+          fi
+
+      - id: configs
+        name: Detect project tool configuration
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          ruff_cfg=""; mypy_cfg=""
+          if [[ ! -f ruff.toml && ! -f .ruff.toml ]] && ! grep -qs '^\[tool\.ruff' pyproject.toml; then
+            ruff_cfg="$PLATFORM_ROOT/configs/python/ruff.toml"; echo "Ruff: using platform default config"
+          fi
+          if [[ ! -f mypy.ini && ! -f .mypy.ini ]] && ! grep -qs '^\[tool\.mypy' pyproject.toml && ! grep -qs '^\[mypy' setup.cfg; then
+            mypy_cfg="$PLATFORM_ROOT/configs/python/mypy.ini"; echo "mypy: using platform default config"
+          fi
+          { echo "ruff=$ruff_cfg"; echo "mypy=$mypy_cfg"; } >> "$GITHUB_OUTPUT"
+
+      - name: Lint (Ruff)
+        if: inputs.run-lint
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          CFG: ${{ steps.configs.outputs.ruff }}
+        run: |
+          read -ra run <<< "$RUN"
+          args=(check --output-format=github)
+          [[ -n "$CFG" ]] && args+=(--config "$CFG")
+          "${run[@]}" ruff "${args[@]}" .
+
+      - name: Format check
+        if: inputs.format-check != 'none'
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          TOOL: ${{ inputs.format-check }}
+          CFG: ${{ steps.configs.outputs.ruff }}
+        run: |
+          read -ra run <<< "$RUN"
+          if [[ "$TOOL" == ruff ]]; then
+            args=(format --check --diff)
+            [[ -n "$CFG" ]] && args+=(--config "$CFG")
+            "${run[@]}" ruff "${args[@]}" .
+          else
+            "${run[@]}" black --check --diff .
+          fi
+
+      - name: Type check (mypy)
+        if: inputs.run-type-check
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          CFG: ${{ steps.configs.outputs.mypy }}
+          TARGETS: ${{ inputs.mypy-targets }}
+        run: |
+          read -ra run <<< "$RUN"
+          read -ra targets <<< "$TARGETS"
+          args=()
+          [[ -n "$CFG" ]] && args+=(--config-file "$CFG")
+          "${run[@]}" mypy "${args[@]}" "${targets[@]}"
+
+      - id: tests
+        name: Unit tests (pytest)
+        if: inputs.run-tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          TEST_PATH: ${{ inputs.test-path }}
+          TEST_ARGS: ${{ inputs.test-args }}
+          COV_SOURCE: ${{ inputs.coverage-source }}
+        run: |
+          set -euo pipefail
+          read -ra run <<< "$RUN"
+          read -ra paths <<< "$TEST_PATH"
+          # shlex-split so quoted arguments such as -m 'not integration' work, without eval
+          mapfile -t extra < <(python3 -c 'import os,shlex,sys;sys.stdout.write("".join(a+"\n" for a in shlex.split(os.environ["TEST_ARGS"])))')
+          mkdir -p reports
+          "${run[@]}" python -m pytest "${paths[@]}" "${extra[@]}" \
+            --junitxml=reports/junit.xml \
+            "--cov=$COV_SOURCE" --cov-report=xml:reports/coverage.xml --cov-report=term-missing
+
+      - name: Integration tests
+        if: inputs.run-integration-tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          RUN: ${{ steps.py.outputs.run-prefix }}
+          CMD: ${{ inputs.integration-test-command }}
+        run: |
+          read -ra run <<< "$RUN"
+          "${run[@]}" bash -c "$CMD"
+
+      - name: Test results
+        if: ${{ !cancelled() && inputs.run-tests }}
+        uses: ashokjung/github-actions-platform/actions/test-report@v1
+        with:
+          name: pytest
+          files: ${{ inputs.working-directory }}/reports/junit.xml
+
+      - id: coverage
+        name: Coverage gate
+        if: ${{ !cancelled() && inputs.run-tests && steps.tests.outcome != 'skipped' }}
+        uses: ashokjung/github-actions-platform/actions/coverage-gate@v1
+        with:
+          files: ${{ inputs.working-directory }}/reports/coverage.xml
+          threshold: ${{ inputs.coverage-threshold }}
+          mode: ${{ inputs.quality-mode }}
+
+      - name: Build wheel and sdist
+        if: inputs.build-package
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PM: ${{ inputs.package-manager }}
+          RUN: ${{ steps.py.outputs.run-prefix }}
+        run: |
+          set -euo pipefail
+          if [[ "$PM" == poetry ]]; then poetry build
+          else python -m build --outdir dist .
+          fi
+          ls -l dist
+
+      - name: Upload package
+        if: inputs.build-package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}
+          path: ${{ inputs.working-directory }}/dist/
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}-reports
+          path: ${{ inputs.working-directory }}/reports/
+          retention-days: ${{ inputs.retention-days }}
+
+  security:
+    name: Security
+    if: inputs.run-security-scan
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    uses: ashokjung/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      codeql: ${{ inputs.codeql }}
+      codeql-languages: python
+      semgrep-config: p/default p/python
+      fail-on: ${{ inputs.security-fail-on }}
+      mode: ${{ inputs.security-mode }}
+      runner: ${{ inputs.runner }}
+      artifact-prefix: ${{ inputs.artifact-name || 'python' }}-security
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [build, security]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: Python CI (${{ inputs.package-manager }}, Python ${{ inputs.python-version }})
+          needs-json: ${{ toJSON(needs) }}

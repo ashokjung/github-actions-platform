@@ -1,0 +1,35 @@
+name: Coverage gate
+description: >
+  Merges JaCoCo, Cobertura or LCOV coverage reports, publishes the total line
+  coverage in the job summary and enforces a minimum threshold.
+inputs:
+  files:
+    description: Newline or comma separated globs (relative to the repository root) of coverage reports.
+    required: true
+  threshold:
+    description: Minimum line coverage in percent. 0 = report only. When > 0 a missing report fails the gate.
+    default: "0"
+  mode:
+    description: blocking (fail below threshold) or warning (annotate only).
+    default: blocking
+  format:
+    description: auto, jacoco, cobertura or lcov.
+    default: auto
+outputs:
+  coverage:
+    description: Total line coverage in percent.
+    value: ${{ steps.gate.outputs.coverage }}
+  passed:
+    description: true when the threshold is met.
+    value: ${{ steps.gate.outputs.passed }}
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        THRESHOLD: ${{ inputs.threshold }}
+        MODE: ${{ inputs.mode }}
+        FORMAT: ${{ inputs.format }}
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/coverage_check.py" --files "$FILES" --threshold "$THRESHOLD" --mode "$MODE" --format "$FORMAT"

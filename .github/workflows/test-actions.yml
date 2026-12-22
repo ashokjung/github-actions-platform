@@ -1,0 +1,328 @@
+# Tests every composite action from THIS commit (local ./actions/ paths),
+# including negative tests that must fail: invalid inputs, missing
+# configuration, coverage below threshold, a leaked secret, a vulnerable
+# dependency and a missing lockfile.
+#
+# Negative-test pattern: the step under test runs with continue-on-error and
+# the next step asserts that its outcome was 'failure'.
+name: Test composite actions
+
+on:
+  push:
+    branches: [main]
+    paths: ["actions/**", "scripts/**", "configs/**", "tests/**", ".github/workflows/test-actions.yml"]
+  pull_request:
+    paths: ["actions/**", "scripts/**", "configs/**", "tests/**", ".github/workflows/test-actions.yml"]
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: test-actions-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  inputs-and-reports:
+    name: validate-inputs, coverage-gate, test-report, job-summary
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: platform-context exposes the repository root
+        id: ctx
+        uses: ./actions/platform-context
+      - name: assert platform root
+        env:
+          ROOT: ${{ steps.ctx.outputs.root }}
+        run: test -f "$ROOT/scripts/validate_inputs.py" && test "$PLATFORM_ROOT" = "$ROOT"
+
+      - name: validate-inputs accepts valid values
+        uses: ./actions/validate-inputs
+        with:
+          checks: |
+            choice|build-tool|maven|maven,gradle
+            path|working-directory|examples|dir
+            number|threshold|80|0|100
+            version|java|21
+      - name: validate-inputs rejects invalid values (expected to fail)
+        id: bad-inputs
+        continue-on-error: true
+        uses: ./actions/validate-inputs
+        with:
+          checks: |
+            choice|build-tool|ant|maven,gradle
+            path|working-directory|../outside|dir
+      - name: assert failure
+        if: steps.bad-inputs.outcome != 'failure'
+        run: echo "::error::validate-inputs should have failed" && exit 1
+
+      - name: coverage-gate passes above threshold
+        id: cov-ok
+        uses: ./actions/coverage-gate
+        with:
+          files: tests/fixtures/coverage/jacoco.xml
+          threshold: "70"
+      - name: assert coverage output
+        env:
+          COVERAGE: ${{ steps.cov-ok.outputs.coverage }}
+        run: test "$COVERAGE" = "80.00"
+
+      - name: coverage-gate fails below threshold (expected to fail)
+        id: cov-low
+        continue-on-error: true
+        uses: ./actions/coverage-gate
+        with:
+          files: tests/fixtures/coverage/lcov.info
+          threshold: "95"
+      - name: coverage-gate fails when the report is missing (expected to fail)
+        id: cov-missing
+        continue-on-error: true
+        uses: ./actions/coverage-gate
+        with:
+          files: does/not/exist.xml
+          threshold: "50"
+      - name: coverage-gate warning mode does not fail
+        uses: ./actions/coverage-gate
+        with:
+          files: tests/fixtures/coverage/lcov.info
+          threshold: "95"
+          mode: warning
+      - name: assert failures
+        if: steps.cov-low.outcome != 'failure' || steps.cov-missing.outcome != 'failure'
+        run: echo "::error::coverage-gate negative tests did not fail" && exit 1
+
+      - name: test-report parses JUnit and TRX
+        id: tests
+        uses: ./actions/test-report
+        with:
+          files: |
+            tests/fixtures/junit/*.xml
+            tests/fixtures/trx/*.trx
+      - name: assert counts
+        env:
+          TOTAL: ${{ steps.tests.outputs.total }}
+          FAILED: ${{ steps.tests.outputs.failed }}
+        run: test "$TOTAL" = "6" && test "$FAILED" = "2"
+
+      - name: job-summary fails on a failed stage (expected to fail)
+        id: summary-fail
+        continue-on-error: true
+        uses: ./actions/job-summary
+        with:
+          needs-json: '{"build":{"result":"success","outputs":{}},"security":{"result":"failure","outputs":{}}}'
+      - name: assert failure
+        if: steps.summary-fail.outcome != 'failure'
+        run: echo "::error::job-summary should have failed" && exit 1
+
+  scanners:
+    name: secret-scan, trivy-scan, semgrep-scan, sbom
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: secret-scan passes on a clean directory
+        uses: ./actions/secret-scan
+        with:
+          scan-mode: dir
+          path: examples/python-fastapi
+          output-dir: reports/clean
+
+      - name: Plant a fake GitHub token (generated at runtime, never committed)
+        run: |
+          mkdir -p scan-target
+          token="ghp_$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 36)"
+          printf 'GITHUB_TOKEN=%s\n' "$token" > scan-target/settings.env
+      - name: secret-scan detects the leak (expected to fail)
+        id: leak
+        continue-on-error: true
+        uses: ./actions/secret-scan
+        with:
+          scan-mode: dir
+          path: scan-target
+          output-dir: reports/leak
+      - name: assert leak detected
+        env:
+          FINDINGS: ${{ steps.leak.outputs.findings }}
+          OUTCOME: ${{ steps.leak.outcome }}
+        run: |
+          [[ "$OUTCOME" == failure && "${FINDINGS:-0}" -ge 1 ]] || { echo "::error::secret-scan did not detect the planted token"; exit 1; }
+          rm -rf scan-target
+
+      - name: trivy-scan flags a vulnerable dependency (expected to fail)
+        id: vuln
+        continue-on-error: true
+        uses: ./actions/trivy-scan
+        with:
+          scan-type: fs
+          target: tests/fixtures/vulnerable-npm
+          scanners: vuln
+          name: trivy-vulnerable
+          skip-dirs: ""
+      - name: assert vulnerability gate failed
+        if: steps.vuln.outcome != 'failure'
+        run: echo "::error::trivy-scan should have failed on lodash 4.17.15" && exit 1
+
+      - name: trivy-scan passes on a clean project
+        uses: ./actions/trivy-scan
+        with:
+          scan-type: fs
+          target: examples/python-fastapi
+          name: trivy-clean
+
+      # .semgrepignore excludes tests/fixtures/ (intentionally vulnerable code) from
+      # the platform's own scan, so copy the fixtures to a path Semgrep will scan.
+      - name: Copy Semgrep fixtures out of the ignored directory
+        run: mkdir -p sast-target && cp -R tests/fixtures/semgrep/clean tests/fixtures/semgrep/vulnerable sast-target/
+      - name: semgrep-scan runs with a local ruleset
+        uses: ./actions/semgrep-scan
+        with:
+          config: tests/fixtures/semgrep/rules.yml
+          path: sast-target/clean
+      - name: semgrep-scan blocks a finding (expected to fail)
+        id: sast
+        continue-on-error: true
+        uses: ./actions/semgrep-scan
+        with:
+          config: tests/fixtures/semgrep/rules.yml
+          path: sast-target/vulnerable
+          output-dir: reports/sast-vuln
+      - name: assert SAST gate failed
+        if: steps.sast.outcome != 'failure'
+        run: echo "::error::semgrep-scan should have failed" && exit 1
+
+      - name: sbom generates SPDX and CycloneDX
+        id: sbom
+        uses: ./actions/sbom
+        with:
+          target: dir:examples/nodejs-api
+          name: nodejs-api
+      - name: assert SBOM files
+        env:
+          SPDX: ${{ steps.sbom.outputs.spdx }}
+          CDX: ${{ steps.sbom.outputs.cyclonedx }}
+        run: test -s "$SPDX" && test -s "$CDX"
+
+      - if: ${{ !cancelled() }}
+        uses: ./actions/upload-reports
+        with:
+          name: test-actions-scanner-reports
+          path: |
+            reports/
+            security-reports/
+            sbom/
+          retention-days: "5"
+
+  setup-actions:
+    name: setup-*-project
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: setup-python-project (pip)
+        id: py
+        uses: ./actions/setup-python-project
+        with:
+          python-version: "3.12"
+          working-directory: examples/python-fastapi
+      - name: assert python env
+        working-directory: examples/python-fastapi
+        run: python -c "import fastapi, pytest"
+
+      - name: setup-node-project (npm, auto-detected)
+        id: node
+        uses: ./actions/setup-node-project
+        with:
+          working-directory: examples/nodejs-api
+      - name: assert package manager
+        env:
+          PM: ${{ steps.node.outputs.package-manager }}
+        run: test "$PM" = npm && test -d examples/nodejs-api/node_modules
+
+      - name: Prepare a project without a lockfile
+        run: mkdir -p no-lock && echo '{"name":"x","version":"1.0.0"}' > no-lock/package.json
+      - name: setup-node-project fails without a lockfile (expected to fail)
+        id: nolock
+        continue-on-error: true
+        uses: ./actions/setup-node-project
+        with:
+          working-directory: no-lock
+      - name: assert failure
+        if: steps.nolock.outcome != 'failure'
+        run: echo "::error::setup-node-project should require a lockfile" && exit 1
+
+      - name: setup-java-project (maven)
+        id: java
+        uses: ./actions/setup-java-project
+        with:
+          java-version: "21"
+          build-tool: maven
+          working-directory: examples/java-springboot
+      - name: assert build command
+        env:
+          CMD: ${{ steps.java.outputs.build-command }}
+        run: test "$CMD" = mvn
+
+      - name: setup-java-project (gradle wrapper)
+        id: gradle
+        uses: ./actions/setup-java-project
+        with:
+          java-version: "21"
+          build-tool: gradle
+          working-directory: examples/java-gradle
+      - name: assert gradle wrapper
+        env:
+          CMD: ${{ steps.gradle.outputs.build-command }}
+        run: test "$CMD" = ./gradlew
+
+      - name: setup-dotnet-project
+        uses: ./actions/setup-dotnet-project
+        with:
+          global-json-file: examples/dotnet-api/global.json
+          working-directory: examples/dotnet-api
+          project: CampaignApi.sln
+
+  detect-changes:
+    name: detect-changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: all
+        uses: ./actions/detect-changes
+        with:
+          config: examples/monorepo/platform-monorepo.json
+          force-all: "true"
+      - name: assert every project is selected
+        env:
+          ALL: ${{ steps.all.outputs.all }}
+          HAS_JAVA: ${{ steps.all.outputs.has-java }}
+          MATRIX: ${{ steps.all.outputs.matrix-frontend }}
+        run: |
+          test "$HAS_JAVA" = true
+          python3 -c 'import json,os;a=json.loads(os.environ["ALL"]);m=json.loads(os.environ["MATRIX"]);assert len(a)==7,a;assert len(m["include"])==2,m'

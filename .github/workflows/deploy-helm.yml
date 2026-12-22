@@ -1,0 +1,309 @@
+# Reusable Kubernetes deployment with Helm.
+#
+#   validate -> authenticate (kubeconfig secret or AWS EKS via OIDC)
+#   -> helm upgrade --install with the IMMUTABLE image digest
+#   -> wait for rollout (auto-rollback on failure) -> optional HTTP health check
+#   (rollback on failure) -> summary with helm history.
+#
+# Approvals: the job runs in the GitHub Environment named by `environment`.
+# Configure required reviewers / wait timers / branch rules on that environment
+# (Settings -> Environments). See docs/deployment.md for plan availability.
+#
+#   deploy-prod:
+#     needs: image
+#     permissions: { contents: read, id-token: write }
+#     uses: ashokjung/github-actions-platform/.github/workflows/deploy-helm.yml@v1
+#     with:
+#       environment: production
+#       chart: deploy/helm/my-app
+#       release-name: my-app
+#       namespace: my-app
+#       image-repository: ${{ needs.image.outputs.image }}
+#       image-digest: ${{ needs.image.outputs.digest }}
+#     secrets:
+#       KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+name: Deploy (Helm)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment (development, qa, staging, production ...). Protection rules apply.
+        type: string
+        required: true
+      environment-url:
+        description: URL shown on the deployment.
+        type: string
+        default: ""
+      action:
+        description: deploy or rollback.
+        type: string
+        default: deploy
+      rollback-revision:
+        description: Helm revision for action=rollback (0 = previous).
+        type: number
+        default: 0
+      chart:
+        description: Chart directory in the repository, or an OCI reference (oci://ghcr.io/owner/charts/app).
+        type: string
+        required: true
+      chart-version:
+        description: Chart version for OCI/remote charts.
+        type: string
+        default: ""
+      release-name:
+        description: Helm release name.
+        type: string
+        required: true
+      namespace:
+        description: Kubernetes namespace (created if missing).
+        type: string
+        required: true
+      values-files:
+        description: Newline separated values files (relative to the repository root), applied in order.
+        type: string
+        default: ""
+      set-values:
+        description: Newline separated key=value overrides (non-secret), e.g. replicaCount=3.
+        type: string
+        default: ""
+      image-repository:
+        description: Image repository (e.g. ghcr.io/owner/app). Passed as image.repository.
+        type: string
+        default: ""
+      image-digest:
+        description: Image digest sha256:... Passed as image.digest. Required for action=deploy when image-repository is set.
+        type: string
+        default: ""
+      timeout:
+        description: Helm wait timeout.
+        type: string
+        default: 5m
+      health-check-url:
+        description: Optional URL that must return HTTP 2xx after the rollout.
+        type: string
+        default: ""
+      health-check-retries:
+        description: Health check attempts (10 s apart).
+        type: number
+        default: 12
+      auth:
+        description: kubeconfig (KUBECONFIG_B64 secret) or aws-eks (OIDC).
+        type: string
+        default: kubeconfig
+      aws-role-arn:
+        description: IAM role assumed through GitHub OIDC (auth=aws-eks).
+        type: string
+        default: ""
+      aws-region:
+        description: AWS region (auth=aws-eks).
+        type: string
+        default: ""
+      eks-cluster-name:
+        description: EKS cluster name (auth=aws-eks).
+        type: string
+        default: ""
+      helm-version:
+        description: Helm version.
+        type: string
+        default: v4.3.3
+      runner:
+        description: Runner label or JSON array (use a self-hosted runner for private clusters).
+        type: string
+        default: ubuntu-latest
+    secrets:
+      KUBECONFIG_B64:
+        description: Base64 encoded kubeconfig (auth=kubeconfig). Prefer a namespace-scoped service account.
+        required: false
+    outputs:
+      revision:
+        description: Deployed Helm revision.
+        value: ${{ jobs.deploy.outputs.revision }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: deploy-${{ inputs.environment }}-${{ inputs.release-name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ${{ inputs.action }} ${{ inputs.release-name }} -> ${{ inputs.environment }}
+    if: ${{ !startsWith(github.event_name, 'pull_request') }}
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.environment-url }}
+    permissions:
+      contents: read
+      id-token: write   # OIDC to cloud providers (auth=aws-eks); unused for kubeconfig
+    outputs:
+      revision: ${{ steps.result.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+
+      - name: Validate inputs
+        uses: ashokjung/github-actions-platform/actions/validate-inputs@v1
+        with:
+          checks: |
+            choice|action|${{ inputs.action }}|deploy,rollback
+            choice|auth|${{ inputs.auth }}|kubeconfig,aws-eks
+            pattern|release-name|${{ inputs.release-name }}|[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?
+            pattern|namespace|${{ inputs.namespace }}|[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?
+            pattern|timeout|${{ inputs.timeout }}|[0-9]+(s|m|h)
+            pattern|image-digest|${{ inputs.image-digest }}|(|sha256:[a-f0-9]{64})
+            pattern|helm-version|${{ inputs.helm-version }}|v[0-9]+\.[0-9]+\.[0-9]+
+
+      - name: Enforce immutable image reference
+        if: inputs.action == 'deploy' && inputs.image-repository != ''
+        env:
+          DIGEST: ${{ inputs.image-digest }}
+        run: |
+          if [[ -z "$DIGEST" ]]; then
+            echo "::error title=Mutable image reference::image-digest is required. Deploy the digest produced by docker-build (outputs.digest), never a tag."
+            exit 1
+          fi
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+          checksum-policy: required
+
+      - name: Configure kubeconfig
+        if: inputs.auth == 'kubeconfig'
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KUBECONFIG_B64" ]]; then
+            echo "::error::auth=kubeconfig needs the KUBECONFIG_B64 secret (base64 -w0 < kubeconfig)."; exit 1
+          fi
+          umask 077
+          echo "$KUBECONFIG_B64" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: AWS credentials (OIDC)
+        if: inputs.auth == 'aws-eks'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: EKS kubeconfig
+        if: inputs.auth == 'aws-eks'
+        env:
+          CLUSTER: ${{ inputs.eks-cluster-name }}
+          REGION: ${{ inputs.aws-region }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CLUSTER" ]] || { echo "::error::eks-cluster-name is required for auth=aws-eks"; exit 1; }
+          aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" --kubeconfig "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Cluster connectivity
+        env:
+          NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          set -euo pipefail
+          kubectl version
+          if [[ "$(kubectl auth can-i create deployments --namespace "$NAMESPACE" 2>/dev/null || true)" != "yes" ]]; then
+            echo "::warning::The deploy identity may lack permission to manage deployments in '$NAMESPACE' (kubectl auth can-i returned no)."
+          fi
+
+      - id: deploy
+        name: helm upgrade --install
+        if: inputs.action == 'deploy'
+        env:
+          RELEASE: ${{ inputs.release-name }}
+          NAMESPACE: ${{ inputs.namespace }}
+          CHART: ${{ inputs.chart }}
+          CHART_VERSION: ${{ inputs.chart-version }}
+          VALUES_FILES: ${{ inputs.values-files }}
+          SET_VALUES: ${{ inputs.set-values }}
+          IMAGE_REPOSITORY: ${{ inputs.image-repository }}
+          IMAGE_DIGEST: ${{ inputs.image-digest }}
+          TIMEOUT: ${{ inputs.timeout }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          args=(upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" --create-namespace
+                --rollback-on-failure --wait --timeout "$TIMEOUT" --history-max 10
+                --description "sha=${GITHUB_SHA} run=${GITHUB_RUN_ID} env=${ENVIRONMENT}")
+          [[ -n "$CHART_VERSION" ]] && args+=(--version "$CHART_VERSION")
+          while IFS= read -r f; do
+            [[ -z "${f// /}" ]] && continue
+            [[ -f "$f" ]] || { echo "::error::values file '$f' not found"; exit 1; }
+            args+=(-f "$f")
+          done <<< "$VALUES_FILES"
+          if [[ -n "$IMAGE_REPOSITORY" ]]; then
+            args+=(--set-string "image.repository=$IMAGE_REPOSITORY" --set-string "image.digest=$IMAGE_DIGEST")
+          fi
+          while IFS= read -r kv; do
+            [[ -z "${kv// /}" ]] && continue
+            [[ "$kv" == *=* ]] || { echo "::error::set-values line is not key=value: $kv"; exit 1; }
+            args+=(--set "$kv")
+          done <<< "$SET_VALUES"
+          if [[ -d "$CHART" ]]; then helm dependency build "$CHART"; fi
+          helm "${args[@]}"
+
+      - name: Health check
+        if: inputs.action == 'deploy' && inputs.health-check-url != ''
+        env:
+          URL: ${{ inputs.health-check-url }}
+          RETRIES: ${{ inputs.health-check-retries }}
+          RELEASE: ${{ inputs.release-name }}
+          NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 "$RETRIES"); do
+            if curl --fail --silent --show-error --max-time 10 "$URL" >/dev/null; then
+              echo "Health check passed (attempt $i)"; exit 0
+            fi
+            echo "Attempt $i/$RETRIES failed; retrying in 10s"; sleep 10
+          done
+          echo "::error title=Health check failed::$URL did not return 2xx. Rolling back $RELEASE to the previous revision."
+          helm rollback "$RELEASE" 0 --namespace "$NAMESPACE" --wait --timeout 5m || echo "::error::Rollback failed - manual intervention required"
+          exit 1
+
+      - name: helm rollback
+        if: inputs.action == 'rollback'
+        env:
+          RELEASE: ${{ inputs.release-name }}
+          NAMESPACE: ${{ inputs.namespace }}
+          REVISION: ${{ inputs.rollback-revision }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: helm rollback "$RELEASE" "$REVISION" --namespace "$NAMESPACE" --wait --timeout "$TIMEOUT"
+
+      - id: result
+        name: Deployment summary
+        if: ${{ !cancelled() }}
+        env:
+          RELEASE: ${{ inputs.release-name }}
+          NAMESPACE: ${{ inputs.namespace }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE: ${{ inputs.image-repository }}
+          DIGEST: ${{ inputs.image-digest }}
+        run: |
+          rev="$(helm status "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version",""))' || true)"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Deployment: \`$RELEASE\` → $ENVIRONMENT"
+            echo ""
+            [[ -n "$IMAGE" ]] && echo "- Image: \`$IMAGE@$DIGEST\`"
+            echo "- Namespace: \`$NAMESPACE\`  Revision: \`${rev:-n/a}\`"
+            echo ""
+            echo '```'
+            helm history "$RELEASE" -n "$NAMESPACE" --max 5 2>/dev/null || echo "no history"
+            echo '```'
+            echo ""
+            echo "Rollback: re-run this workflow with \`action: rollback\` or \`helm rollback $RELEASE <revision> -n $NAMESPACE\`."
+          } >> "$GITHUB_STEP_SUMMARY"

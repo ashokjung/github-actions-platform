@@ -1,0 +1,37 @@
+name: Platform context
+description: >
+  Exposes the root directory of the github-actions-platform checkout that the
+  runner downloaded for this action, so reusable workflows can use the
+  platform's default configs (configs/) and helper scripts (scripts/) without
+  a second checkout. Also exports PLATFORM_ROOT for later steps.
+outputs:
+  root:
+    description: Absolute path of the platform repository root on the runner.
+    value: ${{ steps.ctx.outputs.root }}
+  configs:
+    description: Absolute path of the platform's configs/ directory.
+    value: ${{ steps.ctx.outputs.configs }}
+  scripts:
+    description: Absolute path of the platform's scripts/ directory.
+    value: ${{ steps.ctx.outputs.scripts }}
+runs:
+  using: composite
+  steps:
+    - id: ctx
+      shell: bash
+      # The only value written to GITHUB_ENV is the runner-controlled action path,
+      # never user input, so the github-env audit does not apply.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        root="$(cd "$GITHUB_ACTION_PATH/../.." && pwd)"
+        if [[ ! -f "$root/scripts/validate_inputs.py" ]]; then
+          echo "::error::Platform files not found next to this action ($root). Reference the action as <owner>/github-actions-platform/actions/platform-context@<ref>."
+          exit 1
+        fi
+        {
+          echo "root=$root"
+          echo "configs=$root/configs"
+          echo "scripts=$root/scripts"
+        } >> "$GITHUB_OUTPUT"
+        echo "PLATFORM_ROOT=$root" >> "$GITHUB_ENV"
+        echo "Platform root: $root"

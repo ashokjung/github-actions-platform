@@ -1,0 +1,32 @@
+name: Test report
+description: Summarises JUnit XML / TRX test results in the job summary and exposes the counts as outputs.
+inputs:
+  files:
+    description: Newline or comma separated globs of JUnit XML or TRX files (relative to the repository root).
+    required: true
+  name:
+    description: Heading used in the job summary.
+    default: Tests
+  require:
+    description: Fail when no report is found.
+    default: "false"
+outputs:
+  total:
+    description: Number of tests.
+    value: ${{ steps.report.outputs.total }}
+  failed:
+    description: Number of failed tests.
+    value: ${{ steps.report.outputs.failed }}
+runs:
+  using: composite
+  steps:
+    - id: report
+      shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        NAME: ${{ inputs.name }}
+        REQUIRE: ${{ inputs.require }}
+      run: |
+        args=(--files "$FILES" --name "$NAME")
+        [[ "$REQUIRE" == "true" ]] && args+=(--require)
+        python3 "$GITHUB_ACTION_PATH/../../scripts/test_report.py" "${args[@]}"

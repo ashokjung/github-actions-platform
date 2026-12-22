@@ -1,0 +1,30 @@
+# Copy to .github/workflows/ci.yml in a React (Vite) application.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/frontend-ci.yml@v1
+    with:
+      framework: react
+      node-version: "22"
+      coverage-threshold: 70
+      run-e2e: false            # true to run Playwright (script "test:e2e")
+      build-env: |
+        VITE_API_URL=https://api.example.com

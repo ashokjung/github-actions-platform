@@ -1,0 +1,8 @@
+# Copy to .semgrepignore in your repository root.
+node_modules/
+dist/
+build/
+target/
+coverage/
+**/*.min.js
+tests/fixtures/

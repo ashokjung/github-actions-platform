@@ -1,0 +1,392 @@
+# Reusable DevSecOps workflow: secrets, SAST, dependency/IaC scanning, SBOM.
+#
+# Called by every language CI workflow (java-ci, python-ci, dotnet-ci,
+# nodejs-ci, frontend-ci) and usable on its own:
+#
+#   jobs:
+#     security:
+#       permissions: { contents: read, security-events: write, actions: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/security-scan.yml@v1
+#       with:
+#         codeql-languages: java-kotlin
+#
+# Tools: Gitleaks (secrets), Semgrep OSS (SAST), Trivy (dependencies +
+# Dockerfile/IaC misconfiguration), GitHub CodeQL (SAST, free on public repos),
+# GitHub Dependency Review (PR dependency diff, free on public repos), Syft (SBOM).
+# Every scanner writes a report artifact; SARIF is uploaded to GitHub code
+# scanning only where the account allows it (public repos, or GHAS).
+name: Security scan
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory to scan (relative to the repository root).
+        type: string
+        default: "."
+      gitleaks:
+        description: Run Gitleaks secret detection.
+        type: boolean
+        default: true
+      gitleaks-scan-mode:
+        description: git (history; PRs scan only their own commits) or dir (working tree).
+        type: string
+        default: git
+      semgrep:
+        description: Run Semgrep SAST.
+        type: boolean
+        default: true
+      semgrep-config:
+        description: Space separated Semgrep rulesets/paths.
+        type: string
+        default: p/default
+      semgrep-exclude-rules:
+        description: Space separated Semgrep rule IDs to skip.
+        type: string
+        default: ""
+      trivy-fs:
+        description: Run Trivy filesystem scan (vulnerable dependencies, Dockerfile/IaC misconfiguration).
+        type: boolean
+        default: true
+      trivy-skip-dirs:
+        description: Comma separated directories excluded from the Trivy filesystem scan.
+        type: string
+        default: node_modules,.git
+      trivy-offline-scan:
+        description: auto (scan online, retry offline if that fails, e.g. on registry rate limits), true (always offline) or false (always online). Offline scans may miss dependencies declared only in remote Maven parents.
+        type: string
+        default: auto
+      codeql:
+        description: "auto (public repos only), always (private repos need GitHub Advanced Security) or never."
+        type: string
+        default: auto
+      codeql-languages:
+        description: Comma list of CodeQL languages (java-kotlin, python, csharp, javascript-typescript, go, ruby, actions). Empty disables CodeQL.
+        type: string
+        default: ""
+      codeql-build-mode:
+        description: none (no build, fastest; supported for java-kotlin, csharp and interpreted languages) or autobuild.
+        type: string
+        default: none
+      codeql-java-version:
+        description: JDK used when codeql-build-mode is autobuild for java-kotlin.
+        type: string
+        default: "21"
+      dependency-review:
+        description: "auto (pull requests in public repos), always (pull requests; private repos need GHAS) or never."
+        type: string
+        default: auto
+      upload-sarif:
+        description: "auto (public repos, not fork PRs), always (requires code scanning to be available) or never."
+        type: string
+        default: auto
+      sbom:
+        description: Generate a source SBOM (SPDX + CycloneDX) with Syft.
+        type: boolean
+        default: true
+      fail-on:
+        description: Comma list of blocking severities (CRITICAL,HIGH,MEDIUM,LOW) or none.
+        type: string
+        default: CRITICAL,HIGH
+      mode:
+        description: blocking or warning (report only; for onboarding).
+        type: string
+        default: blocking
+      retention-days:
+        description: Retention of report artifacts.
+        type: number
+        default: 30
+      runner:
+        description: Linux runner label, or a JSON array of labels for self-hosted runners.
+        type: string
+        default: ubuntu-latest
+      artifact-prefix:
+        description: Prefix for report artifact names (keeps names unique when called several times in one run).
+        type: string
+        default: security
+    outputs:
+      result:
+        description: success or failure.
+        value: ${{ jobs.gate.outputs.result }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  context:
+    name: Scan plan
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      run-codeql: ${{ steps.plan.outputs.run-codeql }}
+      codeql-matrix: ${{ steps.plan.outputs.codeql-matrix }}
+      run-dependency-review: ${{ steps.plan.outputs.run-dependency-review }}
+      upload-sarif: ${{ steps.plan.outputs.upload-sarif }}
+      review-severity: ${{ steps.plan.outputs.review-severity }}
+    steps:
+      - id: plan
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          CODEQL: ${{ inputs.codeql }}
+          LANGS: ${{ inputs.codeql-languages }}
+          DEPREVIEW: ${{ inputs.dependency-review }}
+          UPLOAD: ${{ inputs.upload-sarif }}
+          FAIL_ON: ${{ inputs.fail-on }}
+          MODE: ${{ inputs.mode }}
+          BUILD_MODE: ${{ inputs.codeql-build-mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in "codeql:$CODEQL:auto,always,never" "dependency-review:$DEPREVIEW:auto,always,never" \
+                      "upload-sarif:$UPLOAD:auto,always,never" "mode:$MODE:blocking,warning" "codeql-build-mode:$BUILD_MODE:none,autobuild"; do
+            IFS=: read -r name value allowed <<< "$pair"
+            [[ ",$allowed," == *",$value,"* ]] || { echo "::error::Input '$name' is '$value'; allowed: $allowed"; exit 1; }
+          done
+          public=true; [[ "$PRIVATE" == "true" ]] && public=false
+          is_pr=false; [[ "$EVENT" == pull_request* ]] && is_pr=true
+          fork_pr=false; [[ $is_pr == true && -n "$HEAD_REPO" && "$HEAD_REPO" != "$REPO" ]] && fork_pr=true
+
+          case "$UPLOAD" in
+            always) upload=true ;;
+            never)  upload=false ;;
+            auto)   upload=false; [[ $public == true && $fork_pr == false ]] && upload=true ;;
+          esac
+          [[ $fork_pr == true ]] && upload=false   # fork PRs never get security-events: write
+
+          run_codeql=false
+          if [[ -n "${LANGS// /}" ]]; then
+            case "$CODEQL" in
+              always) run_codeql=true ;;
+              auto) [[ $public == true ]] && run_codeql=true ;;
+            esac
+          elif [[ "$CODEQL" == always ]]; then
+            echo "::error::codeql is 'always' but codeql-languages is empty."; exit 1
+          fi
+          if [[ "$CODEQL" == auto && $public == false && -n "${LANGS// /}" ]]; then
+            echo "::notice title=CodeQL skipped::Private repository: CodeQL needs GitHub Advanced Security. Set codeql: always if your account has it. Semgrep still provides SAST."
+          fi
+          matrix="$(python3 -c 'import json,os;print(json.dumps([l.strip() for l in os.environ["LANGS"].split(",") if l.strip()]))')"
+
+          review=false
+          case "$DEPREVIEW" in
+            always) [[ $is_pr == true ]] && review=true ;;
+            auto) [[ $is_pr == true && $public == true ]] && review=true ;;
+          esac
+
+          sev="$(python3 -c 'import os;l=[s.strip().upper() for s in os.environ["FAIL_ON"].split(",")];o=["LOW","MEDIUM","HIGH","CRITICAL"];m=[x for x in o if x in l];print(m[0].lower() if m else "critical")')"
+          {
+            echo "run-codeql=$run_codeql"
+            echo "codeql-matrix=$matrix"
+            echo "run-dependency-review=$review"
+            echo "upload-sarif=$upload"
+            echo "review-severity=$sev"
+          } >> "$GITHUB_OUTPUT"
+          echo "public=$public pr=$is_pr fork_pr=$fork_pr codeql=$run_codeql dependency-review=$review upload-sarif=$upload"
+
+  gitleaks:
+    name: Secrets (Gitleaks)
+    if: inputs.gitleaks
+    needs: context
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ashokjung/github-actions-platform/actions/secret-scan@v1
+        id: scan
+        with:
+          scan-mode: ${{ inputs.gitleaks-scan-mode }}
+          path: ${{ inputs.gitleaks-scan-mode == 'dir' && inputs.working-directory || '.' }}
+          log-opts: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+          fail-on-findings: ${{ inputs.mode == 'blocking' && 'true' || 'false' }}
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && needs.context.outputs.upload-sarif == 'true' && steps.scan.outputs.report != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ steps.scan.outputs.report }}
+          category: gitleaks
+      - if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ inputs.artifact-prefix }}-gitleaks
+          path: security-reports/
+          retention-days: ${{ inputs.retention-days }}
+
+  sast:
+    name: SAST (Semgrep)
+    if: inputs.semgrep
+    needs: context
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ashokjung/github-actions-platform/actions/semgrep-scan@v1
+        id: scan
+        with:
+          config: ${{ inputs.semgrep-config }}
+          exclude-rules: ${{ inputs.semgrep-exclude-rules }}
+          path: ${{ inputs.working-directory }}
+          fail-on: ${{ inputs.fail-on }}
+          mode: ${{ inputs.mode }}
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && needs.context.outputs.upload-sarif == 'true' && steps.scan.outputs.sarif != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ steps.scan.outputs.sarif }}
+          category: semgrep
+      - if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ inputs.artifact-prefix }}-semgrep
+          path: security-reports/
+          retention-days: ${{ inputs.retention-days }}
+
+  dependencies:
+    name: Dependencies & IaC (Trivy)
+    if: inputs.trivy-fs
+    needs: context
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ashokjung/github-actions-platform/actions/trivy-scan@v1
+        id: scan
+        with:
+          scan-type: fs
+          target: ${{ inputs.working-directory }}
+          skip-dirs: ${{ inputs.trivy-skip-dirs }}
+          offline-scan: ${{ inputs.trivy-offline-scan }}
+          fail-on: ${{ inputs.fail-on }}
+          mode: ${{ inputs.mode }}
+          name: trivy-fs
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && needs.context.outputs.upload-sarif == 'true' && steps.scan.outputs.sarif != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ steps.scan.outputs.sarif }}
+          category: trivy-fs
+      - if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ inputs.artifact-prefix }}-trivy-fs
+          path: security-reports/
+          retention-days: ${{ inputs.retention-days }}
+
+  dependency-review:
+    name: Dependency review
+    needs: context
+    if: needs.context.outputs.run-dependency-review == 'true'
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: ${{ needs.context.outputs.review-severity }}
+          fail-on-scopes: runtime
+          warn-only: ${{ inputs.mode == 'warning' }}
+          comment-summary-in-pr: never
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    needs: context
+    if: needs.context.outputs.run-codeql == 'true'
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.context.outputs.codeql-matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up JDK for autobuild
+        if: inputs.codeql-build-mode == 'autobuild' && matrix.language == 'java-kotlin'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.codeql-java-version }}
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ inputs.codeql-build-mode }}
+          source-root: ${{ inputs.working-directory }}
+          queries: security-extended
+      - if: inputs.codeql-build-mode == 'autobuild'
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          working-directory: ${{ inputs.working-directory }}
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ needs.context.outputs.upload-sarif == 'true' && 'always' || 'never' }}
+          output: security-reports/codeql
+      - if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ inputs.artifact-prefix }}-codeql-${{ matrix.language }}
+          path: security-reports/
+          retention-days: ${{ inputs.retention-days }}
+
+  sbom:
+    name: SBOM (Syft)
+    if: inputs.sbom
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ashokjung/github-actions-platform/actions/sbom@v1
+        with:
+          target: dir:${{ inputs.working-directory }}
+          name: source-sbom
+          artifact-name: ${{ inputs.artifact-prefix }}-sbom
+          retention-days: ${{ inputs.retention-days }}
+
+  gate:
+    name: Security gate
+    if: always()
+    needs: [context, gitleaks, sast, dependencies, dependency-review, codeql, sbom]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      result: ${{ steps.summary.outputs.result }}
+    steps:
+      - id: summary
+        uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: Security scan
+          needs-json: ${{ toJSON(needs) }}
+          fail-on-failure: "true"

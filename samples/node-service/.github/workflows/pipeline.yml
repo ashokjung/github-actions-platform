@@ -1,0 +1,69 @@
+# Node.js / Express pipeline built entirely from github-actions-platform.
+#
+#   pull request  -> npm ci, ESLint, Prettier, Vitest + coverage, npm pack, security scans, image scan (no push)
+#   push to main  -> the same + push image to GHCR
+#   tag v1.2.3    -> the same + GitHub Release with the npm package tarball + checksums
+#
+# Replace "your-github-username" with your GitHub username (or run the platform's bootstrap.sh).
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/nodejs-ci.yml@v1
+    with:
+      node-version: "22"
+      package-manager: auto # detected from package-lock.json
+      lint: required # fail if package.json has no "lint" script
+      format-check: required # "format:check" script
+      typecheck: auto # runs "typecheck" or tsc --noEmit when tsconfig.json exists
+      test: required # "test" script (vitest run --coverage)
+      coverage-threshold: 80 # reads coverage/lcov.info
+      npm-pack: true
+      artifact-name: node-service
+    # secrets:
+    #   NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+
+  image:
+    needs: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: your-github-username/github-actions-platform/.github/workflows/docker-build.yml@v1
+    with:
+      # Docker Hub: merges push <user>/<repo>:sha-<commit> + :<branch>;
+      # PRs from this repo push :pr-<number> (fork/Dependabot PRs: build + scan only).
+      registry: dockerhub
+      context: .
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, image]
+    permissions:
+      contents: write
+    uses: your-github-username/github-actions-platform/.github/workflows/release.yml@v1
+    with:
+      artifact-pattern: node-service-package

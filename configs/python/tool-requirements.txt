@@ -1,0 +1,8 @@
+# Quality/test tools the python-ci workflow installs when the project does not
+# already provide them. Pinned for reproducibility; bump deliberately.
+ruff==0.17.8
+mypy==2.5.0
+pytest==9.2.0
+pytest-cov==7.1.0
+black==26.12.0
+build==1.6.1

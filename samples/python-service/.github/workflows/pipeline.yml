@@ -1,0 +1,69 @@
+# Python / FastAPI pipeline built entirely from github-actions-platform.
+#
+#   pull request  -> install, Ruff lint + format, mypy, pytest + coverage, wheel/sdist, security scans, image scan (no push)
+#   push to main  -> the same + push image to GHCR
+#   tag v1.2.3    -> the same + GitHub Release with wheel + sdist + checksums
+#
+# Replace "your-github-username" with your GitHub username (or run the platform's bootstrap.sh).
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/python-ci.yml@v1
+    with:
+      python-version: "3.12"
+      package-manager: pip                      # or poetry (needs poetry.lock)
+      requirements-files: requirements-dev.txt  # includes requirements.txt
+      format-check: ruff                        # or black / none
+      run-type-check: true
+      coverage-source: app
+      coverage-threshold: 80
+      test-args: -m 'not integration'
+      build-package: true
+      artifact-name: python-service-dist
+    # secrets:
+    #   PIP_EXTRA_INDEX_URL: ${{ secrets.PIP_EXTRA_INDEX_URL }}
+
+  image:
+    needs: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: your-github-username/github-actions-platform/.github/workflows/docker-build.yml@v1
+    with:
+      # Docker Hub: merges push <user>/<repo>:sha-<commit> + :<branch>;
+      # PRs from this repo push :pr-<number> (fork/Dependabot PRs: build + scan only).
+      registry: dockerhub
+      context: .
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, image]
+    permissions:
+      contents: write
+    uses: your-github-username/github-actions-platform/.github/workflows/release.yml@v1
+    with:
+      artifact-pattern: python-service-dist

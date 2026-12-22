@@ -1,0 +1,10 @@
+# Default configuration for actions/dependency-review-action
+# (runs on pull requests in public repositories, or private ones with GitHub Advanced Security).
+fail-on-severity: high
+fail-on-scopes:
+  - runtime
+# Optional licence policy; uncomment to block copyleft licences in runtime deps.
+# deny-licenses:
+#   - GPL-3.0-only
+#   - AGPL-3.0-only
+comment-summary-in-pr: never

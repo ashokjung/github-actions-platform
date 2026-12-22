@@ -1,0 +1,18 @@
+# Platform default Ruff configuration (used only when the project has no Ruff
+# config of its own in ruff.toml, .ruff.toml or pyproject.toml [tool.ruff]).
+line-length = 120
+target-version = "py310"
+extend-exclude = ["migrations", ".venv", "build", "dist"]
+
+[lint]
+# E/W pycodestyle, F pyflakes, I isort, B bugbear, UP pyupgrade,
+# S bandit (security), C4 comprehensions, SIM simplify, RUF ruff-specific
+select = ["E", "W", "F", "I", "B", "UP", "S", "C4", "SIM", "RUF"]
+ignore = ["E501"]  # line length is the formatter's job
+
+[lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106"]  # assert and dummy credentials are fine in tests
+"**/test_*.py" = ["S101", "S105", "S106"]
+
+[format]
+quote-style = "double"

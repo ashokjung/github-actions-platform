@@ -1,0 +1,30 @@
+# Build / test output
+node_modules/
+coverage/
+!tests/fixtures/coverage/
+reports/
+security-reports/
+dist/
+build/
+target/
+bin/
+obj/
+TestResults/
+.gradle/
+playwright-report/
+test-results/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+.coverage
+# Editors
+.idea/
+.vscode/
+*.iml
+.DS_Store
+# Local CI (make / scripts/local_ci.py)
+.local-ci/
+.platformvenv/

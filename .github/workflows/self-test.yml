@@ -1,0 +1,211 @@
+# Integration tests: run every reusable workflow from THIS commit against the
+# example applications, exactly as a consumer repository would.
+#
+# Note: the reusable workflows reference the platform's composite actions at
+# @v1, so this exercises *this commit's workflow logic* with the *released v1
+# actions*. Composite-action changes are tested by test-actions.yml (local
+# paths). See docs/versioning.md for the release flow.
+name: Self-test (examples)
+
+on:
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md", "prompts/**"]
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md", "prompts/**"]
+  workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * 1"   # weekly: catches toolchain/image drift
+
+permissions: {}
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  java-maven:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/java-ci.yml
+    with:
+      working-directory: examples/java-springboot
+      build-tool: maven
+      java-version: "21"
+      coverage-threshold: 60
+      artifact-name: example-java-maven
+
+  java-gradle:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/java-ci.yml
+    with:
+      working-directory: examples/java-gradle
+      build-tool: gradle
+      java-version: "21"
+      coverage-threshold: 60
+      artifact-name: example-java-gradle
+      run-security-scan: false
+
+  python:
+    permissions:
+      contents: read
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      working-directory: examples/python-fastapi
+      requirements-files: requirements-dev.txt
+      coverage-source: app
+      coverage-threshold: 80
+      build-package: true
+      artifact-name: example-python
+
+  dotnet:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/dotnet-ci.yml
+    with:
+      working-directory: examples/dotnet-api
+      global-json-file: examples/dotnet-api/global.json
+      project: CampaignApi.sln
+      coverage-threshold: 60
+      publish-project: src/CampaignApi/CampaignApi.csproj
+      artifact-name: example-dotnet
+      run-security-scan: false
+
+  nodejs:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/nodejs-ci.yml
+    with:
+      working-directory: examples/nodejs-api
+      lint: required
+      format-check: required
+      test: required
+      coverage-threshold: 80
+      npm-pack: true
+      artifact-name: example-node
+
+  react:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/frontend-ci.yml
+    with:
+      framework: react
+      working-directory: examples/react-app
+      typecheck: required
+      coverage-threshold: 80
+      run-e2e: true
+      artifact-name: example-react
+      run-security-scan: false
+
+  docker:
+    needs: python
+    permissions:
+      contents: read
+      packages: write  # the called docker-build.yml may push to GHCR (push: false here)
+      id-token: write  # the called docker-build.yml signs build provenance (OIDC)
+      attestations: write  # the called docker-build.yml stores the provenance attestation
+      security-events: write  # the called workflow uploads SARIF to code scanning
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      context: examples/python-fastapi
+      image-name: platform-selftest/example-fastapi
+      push: false          # integration test only: build + scan
+
+  # ---- samples/: the consumer repositories documented in samples/README.md
+  sample-java:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/java-ci.yml
+    with:
+      working-directory: samples/java-service
+      coverage-threshold: 70
+      artifact-name: sample-java-jar
+      run-security-scan: false
+
+  sample-java-image:
+    needs: sample-java
+    permissions:
+      contents: read
+      packages: write  # the called docker-build.yml may push to GHCR (push: false here)
+      id-token: write  # the called docker-build.yml signs build provenance (OIDC)
+      attestations: write  # the called docker-build.yml stores the provenance attestation
+      security-events: write  # the called workflow uploads SARIF to code scanning
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      context: samples/java-service
+      artifact-name: sample-java-jar            # build once: package the CI-tested JAR
+      artifact-path: samples/java-service/build-artifact
+      image-name: platform-selftest/sample-java-service
+      push: false
+
+  sample-dotnet:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/dotnet-ci.yml
+    with:
+      working-directory: samples/dotnet-service
+      global-json-file: samples/dotnet-service/global.json
+      project: CampaignApi.sln
+      coverage-threshold: 70
+      publish-project: src/CampaignApi/CampaignApi.csproj
+      artifact-name: sample-dotnet-app
+      run-security-scan: false
+
+  sample-python:
+    permissions:
+      contents: read
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      working-directory: samples/python-service
+      requirements-files: requirements-dev.txt
+      coverage-source: app
+      coverage-threshold: 80
+      test-args: -m 'not integration'
+      run-integration-tests: true
+      integration-test-command: RUN_INTEGRATION=1 pytest -m integration
+      build-package: true
+      artifact-name: sample-python-dist
+      run-security-scan: false
+
+  sample-node:
+    permissions:
+      contents: read
+      packages: read  # the called workflow installs private packages
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/nodejs-ci.yml
+    with:
+      working-directory: samples/node-service
+      lint: required
+      format-check: required
+      test: required
+      coverage-threshold: 80
+      npm-pack: true
+      artifact-name: sample-node
+      run-security-scan: false

@@ -1,0 +1,24 @@
+name: Validate inputs
+description: >
+  Validates workflow inputs (choices, relative paths, numbers, versions,
+  patterns) and fails with clear annotations before any build work starts.
+  Values travel through an environment variable, never through the shell.
+inputs:
+  checks:
+    description: |
+      One check per line, '|' separated:
+        choice|<name>|<value>|a,b,c
+        path|<name>|<value>[|dir|file|any]
+        optional-path|<name>|<value>[|dir|file]
+        number|<name>|<value>|<min>|<max>
+        version|<name>|<value>
+        pattern|<name>|<value>|<regex>
+        nonempty|<name>|<value>
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PLATFORM_CHECKS: ${{ inputs.checks }}
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/validate_inputs.py"

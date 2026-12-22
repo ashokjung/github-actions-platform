@@ -1,0 +1,48 @@
+# Copy to .github/workflows/ci.yml in a Python repository (FastAPI, Flask, Django, library).
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: your-github-username/github-actions-platform/.github/workflows/python-ci.yml@v1
+    with:
+      python-version: "3.12"
+      package-manager: pip     # or poetry
+      coverage-source: app     # your package directory
+      coverage-threshold: 80
+      # build-package: true    # wheel + sdist artifact
+    # secrets:
+    #   PIP_EXTRA_INDEX_URL: ${{ secrets.PIP_EXTRA_INDEX_URL }}
+
+  image:
+    needs: ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    uses: your-github-username/github-actions-platform/.github/workflows/docker-build.yml@v1
+    with:
+      # Docker Hub: merges push <user>/<repo>:sha-<commit> + :<branch>;
+      # PRs from this repo push :pr-<number> (fork/Dependabot PRs: build + scan only).
+      registry: dockerhub
+      context: .
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

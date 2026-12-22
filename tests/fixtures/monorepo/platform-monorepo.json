@@ -1,0 +1,12 @@
+{
+  "projects": {
+    "campaign-api":     { "path": "services/campaign-api",     "type": "java",     "dependsOn": ["common-java"] },
+    "notification-api": { "path": "services/notification-api", "type": "python",   "dependsOn": ["common-python"] },
+    "payment-api":      { "path": "services/payment-api",      "type": "java",     "dependsOn": ["common-java"] },
+    "customer-portal":  { "path": "frontend/customer-portal",  "type": "frontend" },
+    "admin-portal":     { "path": "frontend/admin-portal",     "type": "frontend", "with": { "build-output": "dist/admin-portal/browser" } },
+    "common-java":      { "path": "libraries/common-java",     "type": "java" },
+    "common-python":    { "path": "libraries/common-python",   "type": "python" }
+  },
+  "globalTriggers": [".github/workflows/**", ".github/platform-monorepo.json"]
+}

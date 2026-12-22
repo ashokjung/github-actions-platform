@@ -1,0 +1,323 @@
+# Reusable .NET / C# CI: restore -> build (Roslyn + NetAnalyzers) ->
+# dotnet format -> tests (xUnit/NUnit/MSTest) + Coverlet coverage gate ->
+# publish / pack -> artifacts -> security scans -> summary.
+# Works for ASP.NET Core APIs, worker services, class libraries, console apps
+# and multi-project solutions.
+#
+#   jobs:
+#     ci:
+#       permissions: { contents: read, security-events: write, actions: read }
+#       uses: ashokjung/github-actions-platform/.github/workflows/dotnet-ci.yml@v1
+#       with:
+#         dotnet-version: 8.0.x
+#         project: MyApplication.sln
+name: .NET CI
+
+on:
+  workflow_call:
+    inputs:
+      dotnet-version:
+        description: SDK version(s), e.g. 8.0.x (newline separated for several).
+        type: string
+        default: 8.0.x
+      global-json-file:
+        description: Path to global.json (relative to the repository root); overrides dotnet-version.
+        type: string
+        default: ""
+      working-directory:
+        description: Directory containing the solution/project.
+        type: string
+        default: "."
+      project:
+        description: Solution (.sln/.slnx) or project (.csproj) relative to working-directory. Empty = the single one dotnet finds.
+        type: string
+        default: ""
+      configuration:
+        description: Build configuration.
+        type: string
+        default: Release
+      treat-warnings-as-errors:
+        description: Fail the build on any compiler/analyzer warning (-warnaserror).
+        type: boolean
+        default: false
+      format-check:
+        description: Run dotnet format --verify-no-changes.
+        type: boolean
+        default: true
+      quality-mode:
+        description: blocking or warning (applies to format check and the coverage gate).
+        type: string
+        default: blocking
+      run-tests:
+        description: Run dotnet test.
+        type: boolean
+        default: true
+      test-filter:
+        description: dotnet test --filter expression for unit tests, e.g. "Category!=Integration".
+        type: string
+        default: ""
+      run-integration-tests:
+        description: Run a second dotnet test pass with integration-test-filter.
+        type: boolean
+        default: false
+      integration-test-filter:
+        description: Filter for integration tests.
+        type: string
+        default: Category=Integration
+      coverage-threshold:
+        description: Minimum line coverage % (Coverlet; requires the coverlet.collector package in test projects).
+        type: number
+        default: 0
+      publish-project:
+        description: Project to dotnet publish (relative to working-directory). Empty = no publish.
+        type: string
+        default: ""
+      pack:
+        description: Create NuGet packages with dotnet pack.
+        type: boolean
+        default: false
+      artifact-name:
+        description: Artifact name. Default <repository>-dotnet.
+        type: string
+        default: ""
+      retention-days:
+        description: Artifact retention days.
+        type: number
+        default: 14
+      nuget-source-url:
+        description: Private NuGet feed URL (credentials from NUGET_USERNAME / NUGET_AUTH_TOKEN secrets).
+        type: string
+        default: ""
+      run-security-scan:
+        description: Run the security-scan workflow.
+        type: boolean
+        default: true
+      security-mode:
+        description: blocking or warning.
+        type: string
+        default: blocking
+      security-fail-on:
+        description: Blocking severities.
+        type: string
+        default: CRITICAL,HIGH
+      codeql:
+        description: auto (public repos), always or never.
+        type: string
+        default: auto
+      runner:
+        description: Runner label or JSON array.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Build job timeout.
+        type: number
+        default: 30
+    secrets:
+      NUGET_USERNAME:
+        description: Username for the private NuGet feed.
+        required: false
+      NUGET_AUTH_TOKEN:
+        description: Token/password for the private NuGet feed.
+        required: false
+    outputs:
+      artifact-name:
+        description: Name of the published/packed artifact.
+        value: ${{ jobs.build.outputs.artifact-name }}
+      coverage:
+        description: Line coverage percent.
+        value: ${{ jobs.build.outputs.coverage }}
+      security-result:
+        description: success or failure of the security scan.
+        value: ${{ jobs.security.outputs.result }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build, test & publish
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: read  # install private dependencies from GitHub Packages
+    env:
+      NUGET_USERNAME: ${{ secrets.NUGET_USERNAME }}
+      NUGET_AUTH_TOKEN: ${{ secrets.NUGET_AUTH_TOKEN }}
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+    outputs:
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
+      coverage: ${{ steps.coverage.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ashokjung/github-actions-platform/actions/platform-context@v1
+
+      - name: Validate inputs
+        uses: ashokjung/github-actions-platform/actions/validate-inputs@v1
+        with:
+          checks: |
+            path|working-directory|${{ inputs.working-directory }}|dir
+            optional-path|project|${{ inputs.project && format('{0}/{1}', inputs.working-directory, inputs.project) || '' }}|file
+            optional-path|publish-project|${{ inputs.publish-project && format('{0}/{1}', inputs.working-directory, inputs.publish-project) || '' }}|file
+            pattern|configuration|${{ inputs.configuration }}|[A-Za-z0-9_.-]+
+            choice|quality-mode|${{ inputs.quality-mode }}|blocking,warning
+            choice|security-mode|${{ inputs.security-mode }}|blocking,warning
+            number|coverage-threshold|${{ inputs.coverage-threshold }}|0|100
+
+      - id: meta
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: echo "artifact-name=${ARTIFACT_NAME:-${REPO_NAME}-dotnet}" >> "$GITHUB_OUTPUT"
+
+      - uses: ashokjung/github-actions-platform/actions/setup-dotnet-project@v1
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+          global-json-file: ${{ inputs.global-json-file }}
+          working-directory: ${{ inputs.working-directory }}
+          project: ${{ inputs.project }}
+          nuget-source-url: ${{ inputs.nuget-source-url }}
+
+      - id: build
+        name: Build (analyzers enabled)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          WARN_AS_ERROR: ${{ inputs.treat-warnings-as-errors }}
+        run: |
+          set -euo pipefail
+          target=(); [[ -n "$PROJECT" ]] && target=("$PROJECT")
+          args=(-c "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true -p:EnableNETAnalyzers=true)
+          [[ "$WARN_AS_ERROR" == true ]] && args+=(-warnaserror)
+          dotnet build "${target[@]}" "${args[@]}"
+
+      - name: Format check (dotnet format)
+        if: inputs.format-check
+        continue-on-error: ${{ inputs.quality-mode == 'warning' }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+        run: |
+          target=(); [[ -n "$PROJECT" ]] && target=("$PROJECT")
+          dotnet format "${target[@]}" --verify-no-changes --no-restore --verbosity minimal \
+            || { echo "::error title=Formatting::Run 'dotnet format' locally and commit the result."; exit 1; }
+
+      - id: tests
+        name: Unit tests
+        if: inputs.run-tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          target=(); [[ -n "$PROJECT" ]] && target=("$PROJECT")
+          args=(-c "$CONFIGURATION" --no-build --logger trx --results-directory TestResults --collect "XPlat Code Coverage")
+          [[ -n "$FILTER" ]] && args+=(--filter "$FILTER")
+          dotnet test "${target[@]}" "${args[@]}"
+
+      - name: Integration tests
+        if: inputs.run-integration-tests
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          FILTER: ${{ inputs.integration-test-filter }}
+        run: |
+          target=(); [[ -n "$PROJECT" ]] && target=("$PROJECT")
+          dotnet test "${target[@]}" -c "$CONFIGURATION" --no-build --logger trx --results-directory TestResults/integration --filter "$FILTER"
+
+      - name: Test results
+        if: ${{ !cancelled() && inputs.run-tests }}
+        uses: ashokjung/github-actions-platform/actions/test-report@v1
+        with:
+          name: dotnet test
+          files: ${{ inputs.working-directory }}/TestResults/**/*.trx
+
+      - id: coverage
+        name: Coverage gate
+        if: ${{ !cancelled() && inputs.run-tests && steps.tests.outcome == 'success' }}
+        uses: ashokjung/github-actions-platform/actions/coverage-gate@v1
+        with:
+          files: ${{ inputs.working-directory }}/TestResults/**/coverage.cobertura.xml
+          threshold: ${{ inputs.coverage-threshold }}
+          mode: ${{ inputs.quality-mode }}
+
+      - name: Publish
+        if: inputs.publish-project != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PUBLISH_PROJECT: ${{ inputs.publish-project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: dotnet publish "$PUBLISH_PROJECT" -c "$CONFIGURATION" --no-build -o "$RUNNER_TEMP/platform-out/publish"
+
+      - name: Pack
+        if: inputs.pack
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PROJECT: ${{ inputs.project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          target=(); [[ -n "$PROJECT" ]] && target=("$PROJECT")
+          dotnet pack "${target[@]}" -c "$CONFIGURATION" --no-build -o "$RUNNER_TEMP/platform-out/nupkgs"
+
+      - name: Upload artifact
+        if: inputs.publish-project != '' || inputs.pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}
+          # Outside the workspace and not a dot-directory: upload-artifact skips
+          # hidden paths, which made the old .platform-out/ upload empty.
+          path: ${{ runner.temp }}/platform-out/
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+          include-hidden-files: false
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: ashokjung/github-actions-platform/actions/upload-reports@v1
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}-reports
+          path: ${{ inputs.working-directory }}/TestResults/
+          retention-days: ${{ inputs.retention-days }}
+
+  security:
+    name: Security
+    if: inputs.run-security-scan
+    permissions:
+      contents: read
+      security-events: write  # upload SARIF results to code scanning
+      actions: read  # CodeQL and SARIF upload read workflow run metadata
+    uses: ashokjung/github-actions-platform/.github/workflows/security-scan.yml@v1
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      codeql: ${{ inputs.codeql }}
+      codeql-languages: csharp
+      semgrep-config: p/default p/csharp
+      fail-on: ${{ inputs.security-fail-on }}
+      mode: ${{ inputs.security-mode }}
+      runner: ${{ inputs.runner }}
+      artifact-prefix: ${{ inputs.artifact-name || 'dotnet' }}-security
+
+  summary:
+    name: Summary
+    if: always()
+    needs: [build, security]
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: ashokjung/github-actions-platform/actions/job-summary@v1
+        with:
+          title: .NET CI (${{ inputs.configuration }})
+          needs-json: ${{ toJSON(needs) }}

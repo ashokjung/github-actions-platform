@@ -1,0 +1,68 @@
+# Releases the platform itself.
+#
+#   git tag v1.4.0 && git push origin v1.4.0
+#
+# 1. Re-runs validation and composite-action tests on the tagged commit.
+# 2. Creates the GitHub Release (notes generated from merged PRs).
+# 3. Moves the floating major tag (v1) to this commit so consumers pinned to
+#    @v1 receive the update. Pre-releases (v1.4.0-rc.1) never move v1.
+name: Release platform
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-platform
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate-platform.yml
+
+  test-actions:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test-actions.yml
+
+  release:
+    name: Create release and move the major tag
+    needs: [validate, test-actions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # create the platform release and move the v1 tag
+    steps:
+      - name: Create release and move major tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not vMAJOR.MINOR.PATCH[-prerelease]"; exit 1
+          fi
+          major="v${BASH_REMATCH[1]}"
+          pre="${BASH_REMATCH[4]}"
+          args=(--repo "$REPO" --verify-tag --generate-notes --title "$TAG")
+          [[ -n "$pre" ]] && args+=(--prerelease)
+          gh release create "$TAG" "${args[@]}"
+          if [[ -z "$pre" ]]; then
+            if gh api "repos/$REPO/git/ref/tags/$major" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$REPO/git/refs/tags/$major" -f sha="$SHA" -F force=true >/dev/null
+            else
+              gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$major" -f sha="$SHA" >/dev/null
+            fi
+            echo "Moved $major -> $SHA"
+          fi
+          echo "### Released $TAG (major tag: ${pre:+not moved, pre-release}${pre:-$major})" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,129 @@
+name: Setup Node.js project
+description: >
+  Detects the package manager (npm, pnpm, yarn classic or yarn berry) from the
+  lockfile, installs Node.js with dependency caching, configures an optional
+  private registry and performs a frozen-lockfile install.
+inputs:
+  node-version:
+    description: Node.js version, e.g. 22, 24, lts/*. Ignored when node-version-file is set.
+    default: "22"
+  node-version-file:
+    description: Optional file with the Node version (.nvmrc, .node-version, package.json), relative to the repository root.
+    default: ""
+  package-manager:
+    description: auto, npm, pnpm or yarn. auto = detect from the lockfile.
+    default: auto
+  working-directory:
+    description: Directory containing package.json.
+    default: "."
+  registry-url:
+    description: Optional private registry URL (e.g. https://npm.pkg.github.com). The token is read from NODE_AUTH_TOKEN.
+    default: ""
+  registry-scope:
+    description: Optional npm scope for the private registry (e.g. @my-org).
+    default: ""
+  pnpm-version:
+    description: pnpm version used when package.json has no "packageManager" field.
+    default: "10"
+  install:
+    description: Run the frozen-lockfile install.
+    default: "true"
+outputs:
+  package-manager:
+    description: Resolved package manager (npm, pnpm, yarn).
+    value: ${{ steps.detect.outputs.pm }}
+  lockfile:
+    description: Lockfile path relative to the repository root.
+    value: ${{ steps.detect.outputs.lockfile }}
+runs:
+  using: composite
+  steps:
+    - name: Validate
+      shell: bash
+      env:
+        PLATFORM_CHECKS: |
+          choice|package-manager|${{ inputs.package-manager }}|auto,npm,pnpm,yarn
+          path|working-directory|${{ inputs.working-directory }}|dir
+          optional-path|node-version-file|${{ inputs.node-version-file }}|file
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/validate_inputs.py"
+
+    - id: detect
+      name: Detect package manager
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REQUESTED: ${{ inputs.package-manager }}
+        WD: ${{ inputs.working-directory }}
+        PNPM_DEFAULT: ${{ inputs.pnpm-version }}
+      run: |
+        set -euo pipefail
+        [[ -f package.json ]] || { echo "::error::No package.json in $(pwd)."; exit 1; }
+        pm="$REQUESTED"
+        if [[ "$pm" == auto ]]; then
+          if   [[ -f pnpm-lock.yaml ]]; then pm=pnpm
+          elif [[ -f yarn.lock ]]; then pm=yarn
+          elif [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then pm=npm
+          else
+            echo "::error title=Lockfile missing::No package-lock.json, pnpm-lock.yaml or yarn.lock in $(pwd). Commit a lockfile so installs are reproducible."
+            exit 1
+          fi
+        fi
+        case "$pm" in
+          npm)  lock=package-lock.json; [[ -f npm-shrinkwrap.json ]] && lock=npm-shrinkwrap.json ;;
+          pnpm) lock=pnpm-lock.yaml ;;
+          yarn) lock=yarn.lock ;;
+        esac
+        [[ -f "$lock" ]] || { echo "::error title=Lockfile missing::package-manager is $pm but $lock does not exist in $(pwd)."; exit 1; }
+        declared="$(node -e 'try{process.stdout.write(require("./package.json").packageManager||"")}catch(e){}' 2>/dev/null || true)"
+        pnpm_version=""
+        if [[ "$pm" == pnpm && "$declared" != pnpm@* ]]; then pnpm_version="$PNPM_DEFAULT"; fi
+        berry=false
+        if [[ "$pm" == yarn && "$declared" =~ ^yarn@([2-9]|[1-9][0-9]) ]]; then berry=true; fi
+        prefix="${WD%/}"; [[ "$prefix" == "." ]] && prefix="" || prefix="${prefix}/"
+        {
+          echo "pm=$pm"
+          echo "lockfile=${prefix}${lock}"
+          echo "pnpm-version=$pnpm_version"
+          echo "yarn-berry=$berry"
+          echo "package-json=${prefix}package.json"
+        } >> "$GITHUB_OUTPUT"
+        echo "Package manager: $pm (lockfile ${prefix}${lock}, packageManager='${declared}')"
+
+    - name: Set up pnpm
+      if: steps.detect.outputs.pm == 'pnpm'
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        version: ${{ steps.detect.outputs.pnpm-version }}
+        package_json_file: ${{ steps.detect.outputs.package-json }}
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+        node-version-file: ${{ inputs.node-version-file }}
+        cache: ${{ steps.detect.outputs.pm }}
+        cache-dependency-path: ${{ steps.detect.outputs.lockfile }}
+        registry-url: ${{ inputs.registry-url }}
+        scope: ${{ inputs.registry-scope }}
+
+    - name: Enable Corepack (Yarn Berry)
+      if: steps.detect.outputs.yarn-berry == 'true'
+      shell: bash
+      run: |
+        if command -v corepack >/dev/null; then corepack enable
+        else echo "::error::This Node.js version ships without Corepack, which Yarn 2+ needs. Use Node 22/24 or add a setup step for Yarn."; exit 1; fi
+
+    - name: Install dependencies (frozen lockfile)
+      if: inputs.install == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PM: ${{ steps.detect.outputs.pm }}
+        BERRY: ${{ steps.detect.outputs.yarn-berry }}
+      run: |
+        set -euo pipefail
+        case "$PM" in
+          npm)  npm ci --no-audit --no-fund ;;
+          pnpm) pnpm install --frozen-lockfile ;;
+          yarn) if [[ "$BERRY" == true ]]; then yarn install --immutable; else yarn install --frozen-lockfile --non-interactive; fi ;;
+        esac

@@ -1,0 +1,73 @@
+name: Setup .NET project
+description: >
+  Installs the .NET SDK, caches the NuGet package folder, optionally adds an
+  authenticated private NuGet feed and runs `dotnet restore`.
+inputs:
+  dotnet-version:
+    description: SDK version(s), e.g. 8.0.x or "8.0.x\n9.0.x". Ignored when global-json-file is set.
+    default: 8.0.x
+  global-json-file:
+    description: Optional path to global.json (relative to repository root).
+    default: ""
+  working-directory:
+    description: Directory used for restore.
+    default: "."
+  project:
+    description: Solution or project file to restore (relative to working-directory). Empty = let dotnet find it.
+    default: ""
+  nuget-source-url:
+    description: Optional private NuGet feed URL. Credentials come from NUGET_USERNAME / NUGET_AUTH_TOKEN environment variables.
+    default: ""
+  restore:
+    description: Run dotnet restore.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Validate
+      shell: bash
+      env:
+        PLATFORM_CHECKS: |
+          path|working-directory|${{ inputs.working-directory }}|dir
+          optional-path|global-json-file|${{ inputs.global-json-file }}|file
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/validate_inputs.py"
+
+    - name: Set up .NET SDK
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: ${{ inputs.global-json-file == '' && inputs.dotnet-version || '' }}
+        global-json-file: ${{ inputs.global-json-file }}
+
+    - name: Cache NuGet packages
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.nuget/packages
+        key: nuget-${{ runner.os }}-${{ hashFiles(format('{0}/**/*.csproj', inputs.working-directory), format('{0}/**/packages.lock.json', inputs.working-directory), format('{0}/**/Directory.Packages.props', inputs.working-directory)) }}
+        restore-keys: nuget-${{ runner.os }}-
+
+    - name: Add private NuGet feed
+      if: inputs.nuget-source-url != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SOURCE_URL: ${{ inputs.nuget-source-url }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${NUGET_AUTH_TOKEN:-}" ]]; then
+          echo "::error::nuget-source-url is set but the NUGET_AUTH_TOKEN secret is empty."; exit 1
+        fi
+        # Written to the user-level config (outside the workspace) so it can never be committed or uploaded.
+        mkdir -p "$HOME/.nuget/NuGet"
+        [[ -f "$HOME/.nuget/NuGet/NuGet.Config" ]] || printf '<?xml version="1.0" encoding="utf-8"?>\n<configuration><packageSources /></configuration>\n' > "$HOME/.nuget/NuGet/NuGet.Config"
+        dotnet nuget add source "$SOURCE_URL" --name platform-private --configfile "$HOME/.nuget/NuGet/NuGet.Config" \
+          --username "${NUGET_USERNAME:-${GITHUB_ACTOR}}" --password "$NUGET_AUTH_TOKEN" --store-password-in-clear-text
+
+    - name: Restore
+      if: inputs.restore == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$PROJECT" ]]; then dotnet restore "$PROJECT"; else dotnet restore; fi

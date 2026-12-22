@@ -1,0 +1,29 @@
+# Dogfooding: the platform scans itself with its own security workflow.
+name: Platform security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "11 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    permissions:
+      contents: read
+      security-events: write  # the called workflow uploads SARIF to code scanning
+      actions: read  # the called workflow's CodeQL/SARIF steps read run metadata
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      codeql-languages: actions,python
+      semgrep-config: p/default p/github-actions
+      # The platform's workflows call its own actions at the floating @v1 tag on
+      # purpose (that is how fixes reach consumers). Third-party actions stay
+      # SHA-pinned, enforced by scripts/check_pinned_actions.py.
+      semgrep-exclude-rules: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+      trivy-skip-dirs: node_modules,.git,tests/fixtures
+      artifact-prefix: platform-security

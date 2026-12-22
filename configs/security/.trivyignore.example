@@ -1,0 +1,4 @@
+# Copy to .trivyignore in your repository root to accept specific findings.
+# Always record WHY and WHEN to revisit. Expired entries should be removed.
+#
+# CVE-2024-00000   # not reachable: we never parse untrusted XML; revisit 2026-06-30 (owner: @you)

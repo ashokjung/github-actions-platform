@@ -1,0 +1,23 @@
+name: Install pinned tool
+description: >
+  Installs gitleaks, trivy, syft or actionlint from the official GitHub release
+  at a pinned version, verifies the sha256 checksum and adds it to PATH.
+inputs:
+  tool:
+    description: One of gitleaks, trivy, syft, actionlint.
+    required: true
+outputs:
+  path:
+    description: Absolute path of the installed binary.
+    value: ${{ steps.install.outputs.path }}
+  version:
+    description: Installed version.
+    value: ${{ steps.install.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        TOOL: ${{ inputs.tool }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/install_tool.sh" "$TOOL"
